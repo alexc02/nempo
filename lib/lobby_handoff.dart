@@ -1,0 +1,519 @@
+part of 'lobby_session.dart';
+
+extension on LobbySession {
+  Map<String, Object> _rosterMessage() => {
+        ..._lobby!.snapshot.toJson(),
+        if (_lobby!.snapshot.started)
+          'group': {'id': _lobbyId!, 'tokens': _peerTokens},
+      };
+
+  void _acceptGroup(Object? value, LobbySnapshot roster) {
+    if (!roster.started ||
+        value is! Map<String, dynamic> ||
+        value['id'] != _guestIdentity?.lobbyId) return;
+    final tokens = value['tokens'];
+    if (tokens is! Map<String, dynamic> ||
+        tokens[_localPlayer] != _guestIdentity!.token ||
+        tokens.entries.any((entry) =>
+            !roster.players.contains(entry.key) || entry.value is! String)) {
+      return;
+    }
+    _lobbyId = value['id'] as String;
+    _leader ??= roster.players.first;
+    _peerTokens.addAll(tokens.cast<String, String>());
+    _peerEndpoints[_leader!] = _hostEndpoint!;
+    _startGroup();
+  }
+
+  void _startGroup() {
+    _lastHostHeard = _gameTime();
+    _groupTicker ??=
+        Timer.periodic(const Duration(milliseconds: 250), (_) => _tickGroup());
+    if (screen == LobbyScreen.browsing && !_meshAdvertising) {
+      _meshAdvertising = true;
+      unawaited(_nearby
+          .advertise(_localPlayer!, _lobbyId!, peer: true)
+          .catchError((Object _) {
+        _meshAdvertising = false;
+      }));
+    }
+    if (screen == LobbyScreen.hosting && !_meshDiscovering) {
+      _meshDiscovering = true;
+      unawaited(
+          _nearby.discover(requestPermissions: false).catchError((Object _) {
+        _meshDiscovering = false;
+      }));
+    }
+  }
+
+  void _foundGamePeer(String endpoint, String player, String lobbyId) {
+    if (_peerTokens.isEmpty &&
+        reconnecting &&
+        _guestIdentity?.lobbyId == lobbyId) {
+      // A relaunched phone first tries the original Host advertisement, then
+      // rotates through the remaining lobby phones until it finds the Host.
+      _discovered[endpoint] = (name: player, lobbyId: lobbyId);
+      _findReconnectHost();
+      return;
+    }
+    if (lobbyId != _lobbyId ||
+        player == _localPlayer ||
+        !_peerTokens.containsKey(player)) return;
+    _peerAdvertisements[endpoint] = player;
+    _peerAttempts.remove(endpoint);
+    _connectGamePeers();
+  }
+
+  void _connectGamePeers() {
+    if (!_foreground || _gameAbandoned) return;
+    final players = snapshot!.players;
+    final now = _gameTime();
+    for (final entry in _peerAdvertisements.entries) {
+      if (_peerEndpoints.containsKey(entry.value) ||
+          _connections.contains(entry.key)) continue;
+      // The earlier player dials to avoid two simultaneous mesh connections.
+      // The original Host already has links to the guests and uses its
+      // original advertisement when restoring a lost connection.
+      if (players.indexOf(_localPlayer!) > players.indexOf(entry.value)) {
+        continue;
+      }
+      final attempted = _peerAttempts[entry.key];
+      if (attempted != null && now - attempted < const Duration(seconds: 1)) {
+        continue;
+      }
+      _peerAttempts[entry.key] = now;
+      unawaited(_nearby.connect(entry.key).catchError((Object _) {}));
+    }
+  }
+
+  void _sendPeerHello(String endpoint) {
+    unawaited(_sendGame(endpoint, {
+      'type': 'groupHello',
+      'lobbyId': _lobbyId!,
+      'player': _localPlayer!,
+      'token': _peerTokens[_localPlayer]!,
+      'available': _foreground,
+      'sequence': _presenceSequence,
+    }));
+  }
+
+  void _registerGamePeer(String player, String endpoint) {
+    final previous = _peerEndpoints[player];
+    _peerEndpoints[player] = endpoint;
+    _admissionTimers.remove(endpoint)?.cancel();
+    if (previous != null && previous != endpoint) {
+      _connections.remove(previous);
+      _unconfirmedGame.remove(previous);
+      _guestPresenceSequences.remove(previous);
+      unawaited(_disconnect(previous));
+    }
+  }
+
+  void _noteAvailability(String player, bool available) {
+    if (available) {
+      _suspendedPeers.remove(player);
+      _absentSince.remove(player);
+    } else {
+      _suspendedPeers.add(player);
+      _absentSince.putIfAbsent(player, _gameTime);
+    }
+  }
+
+  void _lostGamePeer(String endpoint) {
+    final player = _playerAt(endpoint);
+    if (player == null) return;
+    _peerEndpoints.remove(player);
+    _peerAttempts.remove(endpoint);
+    _absentSince.putIfAbsent(player, _gameTime);
+    _handoff?.reports.remove(player);
+    _handoff?.votes.remove(player);
+    if (player == _leader) _beginHandoff();
+    _checkHostMajority();
+  }
+
+  String? _playerAt(String endpoint) {
+    for (final entry in _peerEndpoints.entries) {
+      if (entry.value == endpoint) return entry.key;
+    }
+    return null;
+  }
+
+  List<String> get _members =>
+      _confirmedFrame?.state.members ?? snapshot!.players;
+
+  int get _majority => _members.length ~/ 2 + 1;
+
+  void _checkHostMajority() {
+    if (_game == null ||
+        _confirmedFrame == null ||
+        _confirmedGame?.phase == ClassicPhase.winner) return;
+    final present = _members.where((player) =>
+        player == _localPlayer || _peerEndpoints.containsKey(player));
+    if (present.length < _majority) _beginHandoff();
+  }
+
+  Duration _phaseRemaining(ClassicState state) {
+    if (state.phase == ClassicPhase.countdown) {
+      if (_confirmedGame?.phase != ClassicPhase.countdown ||
+          _confirmedGame?.round != state.round) {
+        return const Duration(seconds: 3);
+      }
+      final deadline = _countdownDeadline;
+      if (deadline == null) return _countdownRemaining;
+      final remaining = deadline - _gameTime();
+      return remaining.isNegative ? Duration.zero : remaining;
+    }
+    if (state.phase == ClassicPhase.elimination &&
+        _confirmedGame?.phase == ClassicPhase.holding) {
+      return const Duration(seconds: 2);
+    }
+    return _game?.remaining ?? Duration.zero;
+  }
+
+  void _tickGroup() {
+    if (_gameAbandoned || snapshot == null) return;
+    _connectGamePeers();
+    for (final endpoint in _connections) {
+      if (_admissionTimers.containsKey(endpoint)) _sendPeerHello(endpoint);
+    }
+    final frame = _confirmedFrame;
+    if (frame == null) return;
+    if (handingOff) {
+      _tickElection();
+    } else if (_game != null) {
+      if (_gameTime() - _lastCheckpointAt >= const Duration(seconds: 1)) {
+        _lastCheckpointAt = _gameTime();
+        _sendClock();
+      }
+      if (frame.state.phase != ClassicPhase.winner) {
+        for (final entry in _absentSince.entries.toList()) {
+          if (_gameTime() - entry.value >= ClassicGame.reconnectWindow &&
+              frame.state.eliminated.contains(entry.key)) {
+            _game!.removeExpired(entry.key);
+          }
+        }
+      }
+    } else if (frame.state.phase != ClassicPhase.winner &&
+        _gameTime() - _lastHostHeard >= const Duration(seconds: 3)) {
+      _beginHandoff();
+    }
+  }
+
+  void _broadcast(Map<String, Object> message) {
+    for (final endpoint in _peerEndpoints.values.toList()) {
+      unawaited(_sendGame(endpoint, message));
+    }
+  }
+
+  void _sendClock() {
+    final state = _confirmedGame!;
+    _clockFrame = GameFrame(state, _phaseRemaining(state), ++_checkpoint);
+    _clockVotes
+      ..clear()
+      ..add(_localPlayer!);
+    _broadcast({
+      ..._clockFrame!.toJson('gameClock'),
+      'leader': _leader!,
+      'grants': _hostGrants,
+      'electionMembers': _electionMembers,
+      'confirmed': _confirmedFrame!.toJson('frame'),
+    });
+    _confirmClock();
+  }
+
+  void _confirmClock() {
+    final frame = _clockFrame;
+    if (frame == null || _clockVotes.length < _majority) return;
+    _confirmedFrame = frame;
+    _clockFrame = null;
+    _broadcast(frame.toJson('gameClockConfirmed'));
+  }
+
+  void _beginHandoff() {
+    if (handingOff ||
+        _gameAbandoned ||
+        _peerTokens.isEmpty ||
+        _confirmedFrame == null ||
+        _confirmedGame?.phase == ClassicPhase.winner) return;
+    final now = _gameTime();
+    _handoffStarted = now;
+    _handoff = ClassicHandoff(
+      snapshot!.players,
+      _leader!,
+      _localPlayer!,
+      RecoveryReport(_confirmedFrame!, _recordedFrame, _clockFrame),
+    );
+    for (final player in _members) {
+      if (player != _localPlayer && !_peerEndpoints.containsKey(player)) {
+        _absentSince.putIfAbsent(player, () => now);
+      }
+    }
+    _game?.dispose();
+    _game = null;
+    _gameRetry?.cancel();
+    _gameRetry = null;
+    _unconfirmedGame.clear();
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    _passBackTimer?.cancel();
+    _passBackTimer = null;
+    _handoffTimeout = Timer(ClassicGame.reconnectWindow, () {
+      _gameAbandoned = true;
+      _forgetGuest();
+      _changed();
+    });
+    _tickElection();
+    _changed();
+  }
+
+  int get _electionTerm =>
+      _hostTerm + 1 + (_gameTime() - _handoffStarted!).inSeconds ~/ 2;
+
+  void _tickElection() {
+    final election = _handoff!;
+    final term = _electionTerm;
+    if (_lastElectionTerm != term) {
+      _lastElectionTerm = term;
+      _grantedCandidate = null;
+      election.votes.clear();
+    }
+    if (_foreground &&
+        _grantedCandidate == null &&
+        _gameTime() - _handoffStarted! >= const Duration(milliseconds: 500)) {
+      _grantedCandidate = election.candidate;
+      if (_grantedCandidate != null) {
+        election.votes[_localPlayer!] = _grantedCandidate!;
+      }
+    }
+    if (_foreground) {
+      _broadcast({
+        'type': 'handoffReport',
+        'term': term,
+        'previousHost': election.previousHost,
+        ...election.report.toJson(),
+        if (_grantedCandidate != null) 'vote': _grantedCandidate!,
+      });
+    }
+    final grants = election.grants(_localPlayer!);
+    if (election.candidate != _localPlayer ||
+        grants.length < election.majority) {
+      return;
+    }
+    final recovered = election.recovered();
+    final members = election.members;
+    _installLeader(_localPlayer!, term, grants, members, recovered);
+    _broadcast({
+      ...recovered.toJson('handoffStart'),
+      'leader': _localPlayer!,
+      'grants': grants,
+      'electionMembers': members,
+    });
+  }
+
+  void _installLeader(String player, int term, List<String> grants,
+      List<String> electionMembers, GameFrame frame) {
+    final roster = snapshot!;
+    _hostTerm = term;
+    _leader = player;
+    _hostGrants = grants;
+    _electionMembers = electionMembers;
+    _hostEndpoint = _peerEndpoints[player];
+    _lastHostHeard = _gameTime();
+    _lastCheckpointAt = _lastHostHeard;
+    _handoffTimeout?.cancel();
+    _handoffTimeout = null;
+    _handoffStarted = null;
+    _handoff = null;
+    _grantedCandidate = null;
+    _lastElectionTerm = null;
+    _recordedGame = null;
+    _recordedFrame = null;
+    _clockFrame = null;
+    _passRequest = null;
+    _confirmedFrame = frame;
+    _checkpoint = frame.checkpoint;
+    _game?.dispose();
+    _game = null;
+    _clearReconnect();
+    if (player == _localPlayer) {
+      _lobby = Lobby.takeOver(player, roster, _peerEndpoints);
+      _reconnectPlayers
+        ..clear()
+        ..addEntries(_peerTokens.entries.map((e) => MapEntry(e.value, e.key)));
+      final absent = <String, Duration>{};
+      final now = _gameTime();
+      for (final phone in _members) {
+        if (phone == player ||
+            (_peerEndpoints.containsKey(phone) &&
+                !_suspendedPeers.contains(phone))) continue;
+        final departed = _absentSince.putIfAbsent(phone, () => now);
+        final remaining = ClassicGame.reconnectWindow - (now - departed);
+        absent[phone] = remaining.isNegative ? Duration.zero : remaining;
+      }
+      _game = _newClassicGame();
+      _restoringFrame = frame;
+      _game!.restore(frame.state, frame.remaining, absent);
+      _restoringFrame = null;
+      _startBombWhenReady();
+    } else {
+      _lobby = null;
+      _remoteSnapshot = roster;
+      _showConfirmedGame(frame.state, countdownRemaining: frame.remaining);
+      if (!_foreground) _reportPresence();
+    }
+    _changed();
+  }
+
+  bool _receiveHandoff(String endpoint, Map<String, dynamic> message) {
+    final type = message['type'];
+    if (type != 'groupHello' &&
+        type != 'handoffReport' &&
+        type != 'handoffStart' &&
+        type != 'gameClock' &&
+        type != 'gameClockAck' &&
+        type != 'gameClockConfirmed') return false;
+    if (_peerTokens.isEmpty ||
+        !_connections.contains(endpoint) ||
+        _gameAbandoned) return true;
+    if (type == 'groupHello') {
+      final player = message['player'];
+      final token = message['token'];
+      if (player is! String ||
+          player == _localPlayer ||
+          message['lobbyId'] != _lobbyId ||
+          token is! String ||
+          _peerTokens[player] != token ||
+          !_members.contains(player)) return true;
+      final newPeer = _peerEndpoints[player] != endpoint;
+      _registerGamePeer(player, endpoint);
+      if (newPeer) {
+        _sendPeerHello(endpoint);
+        if (_game != null && _lobby!.reconnect(player, endpoint) != null) {
+          _unconfirmedGame.add(endpoint);
+          _sendGameState(_confirmedGame!);
+          _retryGame();
+        }
+      }
+      final available = message['available'];
+      final sequence = message['sequence'];
+      if (available is bool && sequence is int) {
+        if (_game != null) {
+          _applyPresence(endpoint, player, available, sequence);
+        } else {
+          _noteAvailability(player, available);
+        }
+      }
+      return true;
+    }
+    final player = _playerAt(endpoint);
+    if (player == null) return true;
+    final roster = snapshot!.players;
+    if (type == 'handoffReport') {
+      final election = _handoff;
+      if (election != null &&
+          message['previousHost'] == election.previousHost &&
+          message['term'] == _electionTerm) {
+        final report = RecoveryReport.fromJson(message, roster);
+        if (report != null) election.reports[player] = report;
+        final vote = message['vote'];
+        if (vote is String && _lastElectionTerm == _electionTerm) {
+          election.votes.putIfAbsent(player, () => vote);
+        }
+      }
+      return true;
+    }
+    final term = message['hostTerm'] ?? 0;
+    if (term is! int || term < _hostTerm) return true;
+    final frame = GameFrame.fromJson(message, roster);
+    if ((type == 'handoffStart' || type == 'gameClock') && term > _hostTerm) {
+      final grants = _playersIn(message['grants'], roster);
+      final voters = _playersIn(message['electionMembers'], roster);
+      final latest = type == 'handoffStart'
+          ? frame
+          : GameFrame.fromJson(message['confirmed'], roster);
+      if (message['leader'] != player ||
+          grants == null ||
+          voters == null ||
+          grants.any((voter) => !voters.contains(voter)) ||
+          grants.length <= voters.length ~/ 2 ||
+          !grants.contains(player) ||
+          latest == null ||
+          latest.state.revision < (_confirmedGame?.revision ?? 0)) return true;
+      _installLeader(player, term, grants, voters, latest);
+    }
+    if (handingOff || term != _hostTerm) return true;
+    if (type == 'gameClockAck') {
+      if (_game != null &&
+          _members.contains(player) &&
+          message['checkpoint'] == _clockFrame?.checkpoint) {
+        _clockVotes.add(player);
+        _confirmClock();
+      }
+      return true;
+    }
+    if (player != _leader || frame == null) return true;
+    _lastHostHeard = _gameTime();
+    if (type == 'gameClock') {
+      final confirmed = message['confirmed'];
+      if (confirmed is Map<String, dynamic>) {
+        _receiveGameFromHost(endpoint, {
+          ...confirmed,
+          'type': 'gameState',
+          'hostTerm': term,
+        });
+      }
+      if (frame.state.revision == _confirmedGame?.revision &&
+          frame.compareTo(_confirmedFrame!) > 0 &&
+          (_clockFrame == null || frame.compareTo(_clockFrame!) >= 0)) {
+        _clockFrame = frame;
+        unawaited(_sendGame(endpoint, {
+          'type': 'gameClockAck',
+          'checkpoint': frame.checkpoint,
+        }));
+      }
+    } else if (type == 'gameClockConfirmed' &&
+        frame.state.revision == _confirmedGame?.revision &&
+        frame.compareTo(_confirmedFrame!) > 0) {
+      _confirmedFrame = frame;
+    }
+    return true;
+  }
+
+  List<String>? _playersIn(Object? value, List<String> roster) {
+    if (value is! List ||
+        value.any((player) => !roster.contains(player)) ||
+        value.toSet().length != value.length) return null;
+    return value.cast<String>();
+  }
+
+  void _clearGroup() {
+    _groupTicker?.cancel();
+    _groupTicker = null;
+    _handoffTimeout?.cancel();
+    _handoffTimeout = null;
+    _leader = null;
+    _lobbyId = null;
+    _hostTerm = 0;
+    _peerTokens.clear();
+    _peerEndpoints.clear();
+    _peerAdvertisements.clear();
+    _peerAttempts.clear();
+    _absentSince.clear();
+    _suspendedPeers.clear();
+    _meshAdvertising = false;
+    _meshDiscovering = false;
+    _handoffStarted = null;
+    _handoff = null;
+    _grantedCandidate = null;
+    _lastElectionTerm = null;
+    _hostGrants = const [];
+    _electionMembers = const [];
+    _confirmedFrame = null;
+    _recordedFrame = null;
+    _clockFrame = null;
+    _checkpoint = 0;
+    _lastCheckpointAt = Duration.zero;
+    _clockVotes.clear();
+    _gameAbandoned = false;
+  }
+}

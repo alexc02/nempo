@@ -142,6 +142,14 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
                     onPressed: session.browse,
                     child: const Text('Find nearby lobbies'),
                   ),
+                ] else if (session.gameAbandoned) ...[
+                  const Text('Game ended without a winner.'),
+                  FilledButton(
+                    onPressed: session.leave,
+                    child: const Text('Start a new lobby'),
+                  ),
+                ] else if (session.handingOff) ...[
+                  const Text('Waiting for the group to reconnect…'),
                 ] else if (session.reconnecting) ...[
                   const Text('Reconnecting to the Host…'),
                 ] else if (game != null) ...[
@@ -187,7 +195,9 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
                           : () => _join(lobby.key, lobby.value),
                     ),
                 ],
-                if (!session.busy && session.screen != LobbyScreen.home)
+                if (!session.busy &&
+                    !session.gameAbandoned &&
+                    session.screen != LobbyScreen.home)
                   TextButton(
                     onPressed: session.leave,
                     child: Text(game != null
@@ -232,6 +242,7 @@ class _ClassicGameView extends StatelessWidget {
         if (game.phase != ClassicPhase.elimination &&
             game.phase != ClassicPhase.winner)
           Text('Round ${game.round}'),
+        if (session.gameHost != null) Text('Host · ${session.gameHost}'),
         Text(headline, style: Theme.of(context).textTheme.headlineMedium),
         for (final name in game.eliminated.reversed)
           Text(game.forfeited.contains(name)

@@ -41,6 +41,18 @@ class Lobby {
     if (!validNickname(host)) throw ArgumentError.value(host, 'host');
   }
 
+  Lobby.takeOver(
+      this.host, LobbySnapshot snapshot, Map<String, String> endpoints)
+      : code = '' {
+    _revision = snapshot.revision;
+    _started = true;
+    for (final (index, player) in snapshot.players.indexed) {
+      if (player != host)
+        _guests[endpoints[player] ?? '!absent-$index'] = player;
+    }
+    _startedSnapshot = snapshot;
+  }
+
   static const capacity = 8;
   static const minimumPlayers = 3;
   static const maxNicknameLength = 24;
@@ -53,8 +65,10 @@ class Lobby {
   final Map<String, String> _guests = {};
   int _revision = 0;
   bool _started = false;
+  LobbySnapshot? _startedSnapshot;
 
   LobbySnapshot get snapshot =>
+      _startedSnapshot ??
       LobbySnapshot(_revision, [host, ..._guests.values], _started);
 
   Iterable<String> get guests => _guests.keys;

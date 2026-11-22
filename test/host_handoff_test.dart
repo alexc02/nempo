@@ -1,0 +1,270 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hot_potato/lobby_session.dart';
+
+import 'classic_game_test.dart' show ZeroRandom;
+
+void main() {
+  for (final majorityRecorded in [true, false]) {
+    testWidgets(
+        majorityRecorded
+            ? 'handoff preserves a majority-recorded pass before the sender sees confirmation'
+            : 'handoff drops a pass that fell short and the sender can retry',
+        (tester) async {
+      final mesh = NearbyMesh(tester);
+      try {
+        await mesh.start();
+        mesh['Ari'].pass('Bea');
+        await tester.pump();
+        expect(mesh['Bea'].game!.holder, 'Bea');
+        mesh.drop = (from, to, message) {
+          if (message['type'] == 'gameRecordAck') return true;
+          return message['type'] == 'gameRecord' &&
+              (to == 'Dee' || (!majorityRecorded && to == 'Cy'));
+        };
+        mesh['Bea'].pass('Cy');
+        await tester.pump();
+        expect(mesh['Bea'].passing, isTrue);
+
+        mesh.offline('Ari');
+        await tester.pump(const Duration(milliseconds: 750));
+        expect(mesh['Bea'].gameHost, 'Bea');
+        expect(mesh['Cy'].gameHost, 'Bea');
+        expect(mesh['Bea'].game!.holder, majorityRecorded ? 'Cy' : 'Bea');
+        expect(mesh['Bea'].passing, isFalse);
+
+        mesh.drop = null;
+        mesh.online('Ari');
+        await tester.pump(const Duration(seconds: 1));
+        expect(mesh['Ari'].gameHost, 'Bea');
+        expect(mesh['Ari'].game!.eliminated, isEmpty);
+        expect(mesh['Bea'].game!.paused, isFalse);
+        if (!majorityRecorded) {
+          expect(mesh['Bea'].canPassTo('Cy'), isTrue);
+          mesh['Bea'].pass('Cy');
+          await tester.pump();
+        }
+        expect(mesh['Dee'].game!.holder, 'Cy');
+      } finally {
+        await mesh.close();
+      }
+    });
+  }
+
+  testWidgets('an eliminated successor keeps a confirmed explosion',
+      (tester) async {
+    final mesh = NearbyMesh(tester);
+    try {
+      await mesh.start();
+      mesh['Ari'].pass('Bea');
+      await tester.pump();
+      mesh.drop = (from, to, message) =>
+          message['type'] == 'gameState' && message['phase'] == 'elimination';
+      await tester.pump(const Duration(seconds: 15));
+      expect(mesh['Ari'].game!.eliminated, ['Bea']);
+      expect(mesh['Bea'].game!.eliminated, isEmpty);
+      mesh.offline('Ari');
+      mesh.drop = null;
+      await tester.pump(const Duration(milliseconds: 750));
+      expect(mesh['Cy'].gameHost, 'Bea');
+      expect(mesh['Bea'].game!.eliminated, ['Bea']);
+      expect(mesh['Cy'].game!.eliminated, ['Bea']);
+      expect(mesh['Dee'].game!.round, 1);
+    } finally {
+      await mesh.close();
+    }
+  });
+
+  testWidgets('handoff freezes the last confirmed timer checkpoint',
+      (tester) async {
+    final mesh = NearbyMesh(tester);
+    try {
+      await mesh.start();
+      mesh['Ari'].pass('Cy');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 5400));
+      mesh.offline('Ari');
+      await tester.pump(const Duration(seconds: 4));
+      expect(mesh['Cy'].game!.holder, 'Cy');
+      mesh.online('Ari');
+      await tester.pump();
+      expect(mesh['Cy'].game!.paused, isFalse);
+      // The last checkpoint was at five seconds, leaving ten seconds on
+      // the original 15-second bomb, including the fraction since that tick.
+      await tester.pump(const Duration(milliseconds: 9999));
+      expect(mesh['Cy'].game!.eliminated, isEmpty);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(mesh['Cy'].game!.eliminated, ['Cy']);
+    } finally {
+      await mesh.close();
+    }
+  });
+
+  testWidgets(
+      'an expired phone is removed by a majority before another handoff',
+      (tester) async {
+    final mesh = NearbyMesh(tester);
+    try {
+      await mesh.start();
+      mesh['Ari'].pass('Cy');
+      await tester.pump();
+      mesh.offline('Ari');
+      await tester.pump(const Duration(seconds: 11));
+      expect(mesh['Cy'].gameHost, 'Bea');
+      expect(mesh['Cy'].game!.forfeited, ['Ari']);
+      expect(mesh['Cy'].game!.members, ['Bea', 'Cy', 'Dee']);
+      mesh.offline('Bea');
+      await tester.pump(const Duration(milliseconds: 750));
+      expect(mesh['Cy'].gameHost, 'Cy');
+      expect(mesh['Dee'].gameHost, 'Cy');
+    } finally {
+      await mesh.close();
+    }
+  });
+}
+
+class NearbyMesh {
+  NearbyMesh(this.tester) {
+    final clock = tester.binding.clock;
+    final start = clock.now();
+    for (final player in ['Ari', 'Bea', 'Cy', 'Dee']) {
+      final channel = MethodChannel('nearby_cross/$player');
+      sessions[player] = LobbySession(
+        nearbyChannel: channel,
+        gameRandom: ZeroRandom(),
+        gameTime: () => clock.now().difference(start),
+      );
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        final args = call.arguments as Map?;
+        switch (call.method) {
+          case 'startAdvertising':
+            ads[player] = utf8.decode(args!['username'] as Uint8List);
+            for (final listener in listeners.toList()) {
+              _discover(listener, player);
+            }
+          case 'stopAdvertising':
+            ads.remove(player);
+          case 'startDiscovery':
+            listeners.add(player);
+            for (final host in ads.keys.toList()) {
+              _discover(player, host);
+            }
+          case 'stopDiscovery':
+            listeners.remove(player);
+          case 'connect':
+            final peer = args!['endpointId'] as String;
+            if (away.contains(player) || away.contains(peer)) return null;
+            if (links.add(_link(player, peer))) {
+              _event(peer, 'successfulConnection', player);
+              _event(player, 'successfulConnection', peer);
+            }
+          case 'disconnectFrom':
+            final peer = args!['endpointId'] as String;
+            if (links.remove(_link(player, peer))) {
+              _event(peer, 'endpointDisconnected', player);
+              _event(player, 'endpointDisconnected', peer);
+            }
+          case 'sendData':
+            final peer = args!['endpointId'] as String;
+            final data = args['data'] as Uint8List;
+            if (!links.contains(_link(player, peer))) return null;
+            final message =
+                jsonDecode(utf8.decode(data)) as Map<String, dynamic>;
+            if (drop?.call(player, peer, message) != true) {
+              _event(peer, 'payloadReceived', player, message: data);
+            }
+        }
+        return null;
+      });
+    }
+  }
+
+  static const codec = StandardMethodCodec();
+  final WidgetTester tester;
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final sessions = <String, LobbySession>{};
+  final ads = <String, String>{};
+  final listeners = <String>{};
+  final away = <String>{};
+  final links = <String>{};
+  bool Function(String, String, Map<String, dynamic>)? drop;
+
+  LobbySession operator [](String player) => sessions[player]!;
+
+  String _link(String a, String b) => a.compareTo(b) < 0 ? '$a/$b' : '$b/$a';
+
+  void _event(String to, String event, String from,
+      {Uint8List? message, String? advertisement}) {
+    // Platform events are serialized after the outbound method returns.
+    scheduleMicrotask(() {
+      unawaited(messenger.handlePlatformMessage(
+        'nearby_cross/$to',
+        codec.encodeMethodCall(MethodCall(event, {
+          'endpointId': Uint8List.fromList(utf8.encode(from)),
+          if (advertisement != null)
+            'endpointName': Uint8List.fromList(utf8.encode(advertisement)),
+          if (message != null) 'message': message,
+        })),
+        null,
+      ));
+    });
+  }
+
+  void _discover(String listener, String host) {
+    if (listener == host || away.contains(listener) || away.contains(host)) {
+      return;
+    }
+    _event(listener, 'onEndpointFound', host, advertisement: ads[host]);
+  }
+
+  void offline(String player) {
+    away.add(player);
+    for (final peer in sessions.keys.where((name) => name != player)) {
+      if (links.remove(_link(player, peer))) {
+        _event(peer, 'endpointDisconnected', player);
+        _event(player, 'endpointDisconnected', peer);
+      }
+      _event(peer, 'onEndpointLost', player);
+    }
+  }
+
+  void online(String player) {
+    away.remove(player);
+    for (final listener in listeners) {
+      if (ads.containsKey(player)) _discover(listener, player);
+    }
+    for (final peer in ads.keys) {
+      _discover(player, peer);
+    }
+  }
+
+  Future<void> start() async {
+    await this['Ari'].host('Ari');
+    for (final guest in ['Bea', 'Cy', 'Dee']) {
+      await this[guest].browse();
+      await tester.pump();
+      await this[guest].join('Ari', guest, this['Ari'].code!);
+      await tester.pump();
+    }
+    this['Ari'].start();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    for (final session in sessions.values) {
+      expect(session.game!.holder, 'Ari');
+    }
+  }
+
+  Future<void> close() async {
+    for (final entry in sessions.entries) {
+      await entry.value.leave();
+      await tester.pump();
+      entry.value.dispose();
+      messenger.setMockMethodCallHandler(
+          MethodChannel('nearby_cross/${entry.key}'), null);
+    }
+  }
+}

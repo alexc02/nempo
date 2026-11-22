@@ -9,6 +9,52 @@ import 'package:hot_potato/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets('a phone ends the game after ten seconds without a majority',
+      (tester) async {
+    final nearby = NearbyTest(tester);
+    final session = nearby.session;
+    try {
+      await session.browse();
+      await nearby.event('onEndpointFound', 'Ari', null,
+          'HP:12345678901234567890123456789012|Ari');
+      await session.join('Ari', 'Bea', '123456');
+      await nearby.event('successfulConnection', 'Ari');
+      await nearby.event('payloadReceived', 'Ari', {
+        'type': 'roster',
+        'revision': 3,
+        'players': ['Ari', 'Bea', 'Cy'],
+        'started': true,
+        'group': {
+          'id': '12345678901234567890123456789012',
+          'tokens': {
+            'Ari': 'token-Ari',
+            'Bea': nearby.latest('join')['reconnectToken'],
+            'Cy': 'token-Cy',
+          },
+        },
+      });
+      await nearby.event('payloadReceived', 'Ari', {
+        'type': 'gameState',
+        'revision': 2,
+        'round': 1,
+        'phase': 'holding',
+        'eliminated': <String>[],
+        'holder': 'Bea',
+      });
+      await nearby.event('endpointDisconnected', 'Ari');
+      await tester.pump(const Duration(milliseconds: 9999));
+      expect(session.canPassTo('Cy'), isFalse);
+      await tester.pump(const Duration(milliseconds: 1));
+      await tester.pumpWidget(MaterialApp(home: LobbyPage(session: session)));
+      expect(find.text('Game ended without a winner.'), findsOneWidget);
+      await tester.tap(find.text('Start a new lobby'));
+      await tester.pumpAndSettle();
+      expect(find.text('Create lobby'), findsOneWidget);
+    } finally {
+      await nearby.close();
+    }
+  });
+
   testWidgets('a returning guest resumes the same holder and bomb timer',
       (tester) async {
     final nearby = NearbyTest(tester);
@@ -65,7 +111,10 @@ void main() {
       expect(
           nearby.latest('gameReconnectRejected', to: 'late-bea'), isNotEmpty);
 
-      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(milliseconds: 250));
+      await nearby.ack('Cy', nearby.latest('gameRecord'));
+      await nearby.ack('Dee', nearby.latest('gameRecord'));
+      await tester.pump(const Duration(milliseconds: 4750));
       await nearby.ack('Cy', nearby.latest('gameRecord'));
       expect(session.game!.eliminated, ['Bea', 'Ari']);
     } finally {
@@ -73,8 +122,7 @@ void main() {
     }
   });
 
-  testWidgets('a holder forfeit starts a fresh round and one player wins',
-      (tester) async {
+  testWidgets('a holder forfeit starts a fresh round', (tester) async {
     final nearby = NearbyTest(tester);
     final session = nearby.session;
     try {
@@ -99,65 +147,50 @@ void main() {
       }
       await tester.pump(const Duration(seconds: 3));
       expect(session.game!.holder, 'Ari');
-
-      await nearby.event('endpointDisconnected', 'Cy');
-      await tester.pump(const Duration(seconds: 5));
-      await nearby.event('endpointDisconnected', 'Dee');
-      await tester.pump(const Duration(seconds: 5));
-      expect(session.game!.unavailable, ['Dee']);
-      expect(session.game!.winner, isNull);
-      await tester.pump(const Duration(seconds: 5));
-      expect(session.game!.winner, 'Ari');
-      expect(session.game!.forfeited, ['Bea', 'Cy', 'Dee']);
     } finally {
       await nearby.close();
     }
   });
 
-  testWidgets(
-      'departed spectators do not block the surviving players from voting',
+  testWidgets('a departed spectator counts until a majority removes them',
       (tester) async {
     final nearby = NearbyTest(tester);
     final session = nearby.session;
     try {
-      await nearby.hostFour(guests: ['Bea', 'Cy', 'Dee', 'Eli']);
+      await nearby.hostFour();
       session.start();
-      for (final eliminated in ['Bea', 'Cy']) {
-        for (final guest in session.activePlayers.skip(1)) {
-          await nearby.event('payloadReceived', guest, {
-            'type': 'gameStateAck',
-            'revision': session.game!.revision,
-          });
-        }
-        await tester.pump(const Duration(seconds: 3));
-        session.pass(eliminated);
-        for (final guest in ['Dee', 'Eli']) {
-          await nearby.ack(guest, nearby.latest('gameRecord'));
-        }
-        await tester.pump(const Duration(seconds: 15));
-        for (final guest in ['Dee', 'Eli']) {
-          await nearby.ack(guest, nearby.latest('gameRecord'));
-        }
-        expect(session.game!.eliminated, contains(eliminated));
-        await nearby.event('endpointDisconnected', eliminated);
-        expect(session.game!.paused, isFalse);
-        await tester.pump(const Duration(seconds: 2));
-      }
-      for (final guest in ['Dee', 'Eli']) {
-        await nearby.event('payloadReceived', guest, {
-          'type': 'gameStateAck',
-          'revision': session.game!.revision,
-        });
-      }
+      await nearby.finishCountdown();
       await tester.pump(const Duration(seconds: 3));
-      await nearby.event('endpointDisconnected', 'Dee');
-      await tester.pump(const Duration(seconds: 10));
-      session.pass('Eli');
-      await nearby.ack('Eli', nearby.latest('gameRecord'));
-      expect(session.game!.holder, 'Eli');
+      session.pass('Bea');
+      await nearby.confirmLatest();
       await tester.pump(const Duration(seconds: 15));
-      await nearby.ack('Eli', nearby.latest('gameRecord'));
-      expect(nearby.latest('gameState', to: 'Eli')['winner'], 'Ari');
+      await nearby.confirmLatest();
+      expect(session.game!.eliminated, ['Bea']);
+
+      await nearby.event('endpointDisconnected', 'Bea');
+      expect(session.game!.paused, isFalse);
+      await tester.pump(const Duration(seconds: 2));
+      await nearby.finishCountdown();
+      await tester.pump(const Duration(seconds: 3));
+      expect(session.game!.holder, 'Ari');
+
+      session.pass('Cy');
+      await nearby.ack('Cy', nearby.latest('gameRecord'));
+      expect(session.game!.holder, 'Ari');
+      await nearby.ack('Dee', nearby.latest('gameRecord'));
+      expect(session.game!.holder, 'Cy');
+
+      await tester.pump(const Duration(seconds: 5));
+      final removal = nearby.latest('gameRecord');
+      expect(removal['members'], ['Ari', 'Cy', 'Dee']);
+      await nearby.ack('Cy', removal);
+      expect(session.game!.members, isNull);
+      await nearby.ack('Dee', removal);
+      expect(session.game!.members, ['Ari', 'Cy', 'Dee']);
+
+      await nearby.guestPass('Cy', 'Dee');
+      await nearby.ack('Cy', nearby.latest('gameRecord'));
+      expect(session.game!.holder, 'Dee');
     } finally {
       await nearby.close();
     }
@@ -284,6 +317,8 @@ void main() {
             'phase',
             'eliminated',
             'holder',
+            'remainingMicros',
+            'checkpoint',
           ]));
 
       await tester.pump(const Duration(milliseconds: 14999));

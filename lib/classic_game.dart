@@ -11,6 +11,7 @@ class ClassicState {
     required Iterable<String> eliminated,
     Iterable<String> forfeited = const [],
     Iterable<String> unavailable = const [],
+    this.members,
     this.holder,
     this.previousSender,
     this.winner,
@@ -24,6 +25,7 @@ class ClassicState {
   final List<String> eliminated;
   final List<String> forfeited;
   final List<String> unavailable;
+  final List<String>? members;
   final String? holder;
   final String? previousSender;
   final String? winner;
@@ -39,6 +41,7 @@ class ClassicState {
         'round': round,
         'phase': phase.name,
         'eliminated': eliminated,
+        if (members != null) 'members': members!,
         if (forfeited.isNotEmpty) 'forfeited': forfeited,
         if (paused) 'unavailable': unavailable,
         if (holder != null) 'holder': holder!,
@@ -57,6 +60,7 @@ class ClassicState {
     final forfeited = message['forfeited'] ?? const [];
     final unavailable = message['unavailable'] ?? const [];
     final holder = message['holder'];
+    final members = message['members'];
     final previousSender = message['previousSender'];
     final winner = message['winner'];
     if (revision is! int ||
@@ -74,6 +78,11 @@ class ClassicState {
         unavailable.any(
             (name) => !roster.contains(name) || eliminated.contains(name)) ||
         unavailable.toSet().length != unavailable.length ||
+        (members != null &&
+            (members is! List ||
+                members.isEmpty ||
+                members.any((name) => !roster.contains(name)) ||
+                members.toSet().length != members.length)) ||
         (previousSender != null &&
             (!roster.contains(previousSender) ||
                 eliminated.contains(previousSender)))) {
@@ -94,6 +103,7 @@ class ClassicState {
       round: round,
       phase: phase,
       eliminated: eliminated.cast<String>(),
+      members: (members as List?)?.cast<String>(),
       forfeited: forfeited.cast<String>(),
       unavailable: unavailable.cast<String>(),
       holder: phase == ClassicPhase.holding ? holder as String : null,
@@ -110,16 +120,19 @@ class ClassicGame {
     required Duration Function() now,
     required void Function(ClassicState) publish,
     required void Function(ClassicState) record,
+    String? host,
   })  : _roster = List.unmodifiable(roster),
         _random = random,
         _now = now,
         _publish = publish,
-        _record = record;
+        _record = record,
+        _host = host ?? roster.first;
 
   static const passBackDelay = Duration(seconds: 1);
   static const reconnectWindow = Duration(seconds: 10);
 
   final List<String> _roster;
+  final String _host;
   final Random _random;
   final Duration Function() _now;
   final void Function(ClassicState) _publish;
@@ -128,7 +141,6 @@ class ClassicGame {
   ClassicState? _pending;
   ClassicState? get pending => _pending;
   final _recordedBy = <String>{};
-  final _absentVoters = <String>{};
   final _reconnectWindows = <String, ({Timer timer, Duration deadline})>{};
   String? _interruptedPassTo;
   Timer? _phaseTimer;
@@ -139,7 +151,59 @@ class ClassicGame {
   List<String> get _active =>
       _roster.where((name) => !_state!.eliminated.contains(name)).toList();
 
+  List<String> get members => _state?.members ?? _roster;
+
+  Duration get remaining {
+    final deadline = _deadline;
+    if (deadline == null) return Duration.zero;
+    final time = deadline - (_pausedAt ?? _now());
+    return time.isNegative ? Duration.zero : time;
+  }
+
   void start() => _countDown(1);
+
+  void restore(
+      ClassicState state, Duration remaining, Map<String, Duration> absent) {
+    _state = state;
+    _receivedAt = _now();
+    switch (state.phase) {
+      case ClassicPhase.holding:
+        _schedulePhase(remaining, _explode);
+      case ClassicPhase.elimination:
+        _schedulePhase(remaining, () => _countDown(state.round + 1));
+      case ClassicPhase.countdown:
+      case ClassicPhase.winner:
+        break;
+    }
+    _confirm(state);
+    if (state.phase == ClassicPhase.winner) return;
+    for (final entry in absent.entries) {
+      setAvailable(entry.key, false, reconnectFor: entry.value);
+    }
+    if (state.paused && _reconnectWindows.isEmpty) {
+      _pausedAt = _now();
+      _publishAvailability();
+    }
+  }
+
+  void removeExpired(String player) {
+    final state = _state!;
+    if (_pending != null || !members.contains(player) || player == _host) {
+      return;
+    }
+    _propose(ClassicState(
+      revision: state.revision + 1,
+      round: state.round,
+      phase: state.phase,
+      eliminated: state.eliminated,
+      forfeited: state.forfeited,
+      unavailable: state.unavailable,
+      members: members.where((name) => name != player).toList(),
+      holder: state.holder,
+      previousSender: state.previousSender,
+      winner: state.winner,
+    ));
+  }
 
   void _countDown(int round) {
     _confirm(ClassicState(
@@ -147,6 +211,7 @@ class ClassicGame {
       round: round,
       phase: ClassicPhase.countdown,
       eliminated: _state?.eliminated ?? [],
+      members: _state?.members,
       forfeited: _state?.forfeited ?? [],
     ));
   }
@@ -163,6 +228,7 @@ class ClassicGame {
       round: _state!.round,
       phase: ClassicPhase.holding,
       eliminated: _state!.eliminated,
+      members: _state!.members,
       forfeited: _state!.forfeited,
       holder: holder,
     ));
@@ -195,6 +261,7 @@ class ClassicGame {
       round: state.round,
       phase: ClassicPhase.holding,
       eliminated: state.eliminated,
+      members: state.members,
       forfeited: state.forfeited,
       holder: recipient,
       previousSender: sender,
@@ -218,6 +285,7 @@ class ClassicGame {
           ? ClassicPhase.winner
           : ClassicPhase.elimination,
       eliminated: [...state.eliminated, holder],
+      members: state.members,
       forfeited: state.forfeited,
       winner: survivors.length == 1 ? survivors.single : null,
     ));
@@ -226,22 +294,16 @@ class ClassicGame {
   void _propose(ClassicState state) {
     _pending = state;
     _recordedBy.clear();
-    if (_canVote(_roster.first)) {
-      _recordedBy.add(_roster.first);
-    }
+    _recordedBy.add(_host);
     _record(state);
+    _confirmIfRecorded();
   }
-
-  // This is the voting group while the original Host is still in charge.
-  bool _canVote(String player) =>
-      !_state!.forfeited.contains(player) && !_absentVoters.contains(player);
 
   void acknowledge(String player, int revision) {
     final recorded = _pending;
     if (recorded == null ||
         recorded.revision != revision ||
-        !_roster.contains(player) ||
-        !_canVote(player)) {
+        !members.contains(player)) {
       return;
     }
     _recordedBy.add(player);
@@ -250,12 +312,17 @@ class ClassicGame {
 
   void _confirmIfRecorded() {
     final recorded = _pending;
-    if (recorded == null ||
-        _recordedBy.where(_canVote).length <=
-            _roster.where(_canVote).length ~/ 2) {
+    if (recorded == null || _recordedBy.length <= members.length ~/ 2) {
       return;
     }
     _pending = null;
+    if (recorded.members != _state!.members) {
+      _confirm(recorded);
+      if (recorded.phase == ClassicPhase.holding &&
+          !recorded.paused &&
+          remaining == Duration.zero) _explode();
+      return;
+    }
     _receivedAt = _now();
     _confirm(recorded);
     if (recorded.phase == ClassicPhase.holding) {
@@ -271,23 +338,15 @@ class ClassicGame {
     }
   }
 
-  void setAvailable(String player, bool available) {
+  void setAvailable(String player, bool available,
+      {Duration reconnectFor = reconnectWindow}) {
     final state = _state!;
     if (state.phase == ClassicPhase.winner ||
         !_roster.contains(player) ||
         state.forfeited.contains(player)) {
       return;
     }
-    if (available) {
-      _absentVoters.remove(player);
-    } else {
-      _absentVoters.add(player);
-      _recordedBy.remove(player);
-    }
-    if (state.eliminated.contains(player)) {
-      _confirmIfRecorded();
-      return;
-    }
+    if (state.eliminated.contains(player)) return;
     final deadline = _reconnectWindows[player]?.deadline;
     if (deadline != null && _now() >= deadline) {
       _forfeit(player);
@@ -299,10 +358,10 @@ class ClassicGame {
     } else {
       if (deadline != null) return;
       _reconnectWindows[player] = (
-        deadline: _now() + reconnectWindow,
-        timer: Timer(reconnectWindow, () => _forfeit(player)),
+        deadline: _now() + reconnectFor,
+        timer: Timer(reconnectFor, () => _forfeit(player)),
       );
-      if (!state.paused) {
+      if (_pausedAt == null) {
         _phaseTimer?.cancel();
         _pausedAt = _now();
         // Keep the confirmed holder during the pause. A validated pass can
@@ -328,6 +387,10 @@ class ClassicGame {
 
   void _publishAvailability({String? forfeit}) {
     final state = _state!;
+    if (_pending != null) {
+      _pending = null;
+      _recordedBy.clear();
+    }
     final survivors = _active.where((player) => player != forfeit).toList();
     final winner = survivors.length == 1 ? survivors.single : null;
     final newRound =
@@ -359,6 +422,7 @@ class ClassicGame {
       round: state.round + (newRound ? 1 : 0),
       phase: phase,
       eliminated: [...state.eliminated, if (forfeit != null) forfeit],
+      members: state.members,
       forfeited: [...state.forfeited, if (forfeit != null) forfeit],
       unavailable: _reconnectWindows.keys,
       holder: phase == ClassicPhase.holding ? state.holder : null,
@@ -378,6 +442,7 @@ class ClassicGame {
         round: next.round,
         phase: ClassicPhase.holding,
         eliminated: next.eliminated,
+        members: next.members,
         forfeited: next.forfeited,
         holder: recipient,
         previousSender: next.holder,

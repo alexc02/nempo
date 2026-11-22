@@ -58,6 +58,36 @@ def prepare_plugin():
             if stop not in code:
                 raise SystemExit(f"Unexpected nearby_cross implementation of {method}.")
             code = code.replace(stop, reset, 1)
+    send = """            if (discoverer != nil) {
+                var _ = discoverer?.sendData(data: Data(data.data), to: endpointId)
+            } else if (advertiser != nil) {
+                var _ = advertiser?.sendData(data: Data(data.data), to: endpointId)
+            }"""
+    routed_send = """            if discoverer?.connectedEndpoints.contains(endpointId) == true {
+                _ = discoverer?.sendData(data: Data(data.data), to: endpointId)
+            } else if advertiser?.connectedEndpoints.contains(endpointId) == true {
+                _ = advertiser?.sendData(data: Data(data.data), to: endpointId)
+            }"""
+    if routed_send not in code:
+        if send not in code:
+            raise SystemExit("Unexpected nearby_cross implementation of sendData.")
+        code = code.replace(send, routed_send, 1)
+    connector = swift.with_name("Connector.swift")
+    connector_code = connector.read_text()
+    if "var connectedEndpoints = Set<EndpointID>()" not in connector_code:
+        connector_code = connector_code.replace(
+            "     var endpointsFounds",
+            "     var connectedEndpoints = Set<EndpointID>()\n     var endpointsFounds", 1
+        ).replace(
+            "                 callbacks.onSuccessfulConnection",
+            "                 connectedEndpoints.insert(endpointID)\n"
+            "                 callbacks.onSuccessfulConnection", 1
+        ).replace(
+            "                callbacks.onDisconnected",
+            "                connectedEndpoints.remove(endpointID)\n"
+            "                callbacks.onDisconnected", 1
+        )
+        connector.write_text(connector_code)
     swift.write_text(code)
     for source_file in (plugin / "ios/Classes").rglob("*.swift"):
         code = source_file.read_text()
