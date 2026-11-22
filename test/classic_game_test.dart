@@ -6,8 +6,191 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hot_potato/lobby_session.dart';
 import 'package:hot_potato/main.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets('a returning guest resumes the same holder and bomb timer',
+      (tester) async {
+    final nearby = NearbyTest(tester);
+    final session = nearby.session;
+    try {
+      await nearby.hostFour();
+      await tester.pumpWidget(MaterialApp(home: LobbyPage(session: session)));
+      session.start();
+      await nearby.finishCountdown();
+      await tester.pump(const Duration(seconds: 13));
+      await nearby.event('endpointDisconnected', 'Bea');
+      expect(find.text('Waiting for Bea to return…'), findsOneWidget);
+      expect(session.canPassTo('Cy'), isFalse);
+      await tester.pump(const Duration(seconds: 7));
+      await nearby.reconnect('Bea', 'new-bea');
+      expect(session.game!.holder, 'Ari');
+      expect(session.canPassTo('Cy'), isTrue);
+      expect(nearby.latest('gameState', to: 'new-bea')['holder'], 'Ari');
+      nearby.sent.clear();
+      await tester.pump(const Duration(milliseconds: 4999));
+      expect(nearby.sent.where((entry) => entry.$2['type'] == 'gameRecord'),
+          isEmpty);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(nearby.latest('gameRecord')['eliminated'], ['Ari']);
+    } finally {
+      await nearby.close();
+    }
+  });
+
+  testWidgets('a non-holder forfeits at ten seconds and the round resumes',
+      (tester) async {
+    final nearby = NearbyTest(tester);
+    final session = nearby.session;
+    try {
+      await nearby.hostFour();
+      session.start();
+      await nearby.finishCountdown();
+      await tester.pump(const Duration(seconds: 13));
+      await nearby.event('endpointDisconnected', 'Bea');
+      await tester.pump(const Duration(milliseconds: 9999));
+      expect(session.game!.paused, isTrue);
+      expect(session.game!.forfeited, isEmpty);
+
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(session.game!.paused, isFalse);
+      expect(session.game!.round, 1);
+      expect(session.game!.holder, 'Ari');
+      expect(session.game!.forfeited, ['Bea']);
+      expect(session.canPassTo('Bea'), isFalse);
+      await nearby.reconnect('Bea', 'late-bea');
+      expect(
+          nearby.latest('gameReconnectRejected', to: 'late-bea'), isNotEmpty);
+
+      await tester.pump(const Duration(seconds: 5));
+      await nearby.ack('Cy', nearby.latest('gameRecord'));
+      expect(session.game!.eliminated, ['Bea', 'Ari']);
+    } finally {
+      await nearby.close();
+    }
+  });
+
+  testWidgets('a holder forfeit starts a fresh round and one player wins',
+      (tester) async {
+    final nearby = NearbyTest(tester);
+    final session = nearby.session;
+    try {
+      await nearby.hostFour();
+      session.start();
+      await nearby.finishCountdown();
+      await tester.pump(const Duration(seconds: 3));
+      session.pass('Bea');
+      await nearby.confirmLatest();
+
+      await nearby.event('endpointDisconnected', 'Bea');
+      await tester.pump(const Duration(seconds: 10));
+      expect(session.game!.round, 2);
+      expect(session.game!.holder, isNull);
+      expect(session.game!.forfeited, ['Bea']);
+      expect(session.countdown, 3);
+      for (final guest in ['Cy', 'Dee']) {
+        await nearby.event('payloadReceived', guest, {
+          'type': 'gameStateAck',
+          'revision': session.game!.revision,
+        });
+      }
+      await tester.pump(const Duration(seconds: 3));
+      expect(session.game!.holder, 'Ari');
+
+      await nearby.event('endpointDisconnected', 'Cy');
+      await tester.pump(const Duration(seconds: 5));
+      await nearby.event('endpointDisconnected', 'Dee');
+      await tester.pump(const Duration(seconds: 5));
+      expect(session.game!.unavailable, ['Dee']);
+      expect(session.game!.winner, isNull);
+      await tester.pump(const Duration(seconds: 5));
+      expect(session.game!.winner, 'Ari');
+      expect(session.game!.forfeited, ['Bea', 'Cy', 'Dee']);
+    } finally {
+      await nearby.close();
+    }
+  });
+
+  testWidgets('a guest reports app backgrounding and return to the Host',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final preferences = await SharedPreferences.getInstance();
+    final nearby = NearbyTest(tester, preferences: preferences);
+    final session = nearby.session;
+    try {
+      await session.browse();
+      await nearby.event('onEndpointFound', 'Ari');
+      await session.join('Ari', 'Bea', '123456');
+      await nearby.event('successfulConnection', 'Ari');
+      await nearby.event('payloadReceived', 'Ari', {
+        'type': 'roster',
+        'revision': 3,
+        'players': ['Ari', 'Bea', 'Cy'],
+        'started': true,
+      });
+      expect(preferences.getStringList('classicGuest'),
+          ['Ari', 'Bea', nearby.latest('join')['reconnectToken']]);
+      await tester.pumpWidget(MaterialApp(home: LobbyPage(session: session)));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      expect(nearby.latest('gamePresence')['available'], isFalse);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      expect(nearby.latest('gamePresence'), {
+        'type': 'gamePresence',
+        'sequence': 2,
+        'available': true,
+      });
+    } finally {
+      await nearby.close();
+    }
+  });
+
+  testWidgets('a relaunched guest rediscovers the game and restores its state',
+      (tester) async {
+    const lobbyId = '12345678901234567890123456789012';
+    SharedPreferences.setMockInitialValues({
+      'classicGuest': [lobbyId, 'Bea', 'return-token'],
+    });
+    final preferences = await SharedPreferences.getInstance();
+    final nearby = NearbyTest(tester, preferences: preferences);
+    final session = nearby.session;
+    try {
+      await session.restoreGame();
+      expect(session.reconnecting, isTrue);
+      await nearby.event('onEndpointFound', 'different-host-id', null,
+          'HP:00000000000000000000000000000000|Ari');
+      await nearby.event(
+          'onEndpointFound', 'new-endpoint', null, 'HP:$lobbyId|Ari');
+      await nearby.event('successfulConnection', 'new-endpoint');
+      expect(
+          nearby.latest('gameReconnect', to: 'new-endpoint')['reconnectToken'],
+          'return-token');
+      await nearby.event('payloadReceived', 'new-endpoint', {
+        'type': 'gameRejoined',
+        'roster': {
+          'revision': 3,
+          'players': ['Ari', 'Bea', 'Cy'],
+          'started': true,
+        },
+        'state': {
+          'type': 'gameState',
+          'revision': 4,
+          'round': 1,
+          'phase': 'holding',
+          'eliminated': <String>[],
+          'holder': 'Bea',
+        },
+      });
+      expect(session.reconnecting, isFalse);
+      expect(session.localPlayer, 'Bea');
+      expect(session.canPassTo('Cy'), isTrue);
+    } finally {
+      await nearby.close();
+    }
+    expect(preferences.getStringList('classicGuest'), isNull);
+  });
+
   testWidgets('a pass validated before expiry eliminates its recipient',
       (tester) async {
     final nearby = NearbyTest(tester);
@@ -243,12 +426,13 @@ void main() {
 }
 
 class NearbyTest {
-  NearbyTest(this.tester) {
+  NearbyTest(this.tester, {SharedPreferences? preferences}) {
     final clock = tester.binding.clock;
     final started = clock.now();
     session = LobbySession(
       gameRandom: ZeroRandom(),
       gameTime: () => clock.now().difference(started),
+      preferences: preferences,
     );
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'sendData') {
@@ -276,13 +460,13 @@ class NearbyTest {
       .$2;
 
   Future<void> event(String name, String id,
-      [Map<String, Object>? payload]) async {
+      [Map<String, Object>? payload, String? advertisement]) async {
     await messenger.handlePlatformMessage(
       channel.name,
       codec.encodeMethodCall(MethodCall(name, {
         'endpointId': Uint8List.fromList(utf8.encode(id)),
         if (name == 'onEndpointFound')
-          'endpointName': Uint8List.fromList(utf8.encode(id)),
+          'endpointName': Uint8List.fromList(utf8.encode(advertisement ?? id)),
         if (payload != null)
           'message': Uint8List.fromList(utf8.encode(jsonEncode(payload))),
       })),
@@ -299,8 +483,17 @@ class NearbyTest {
         'type': 'join',
         'nickname': name,
         'code': session.code!,
+        'reconnectToken': 'token-$name',
       });
     }
+  }
+
+  Future<void> reconnect(String player, String endpoint) async {
+    await event('successfulConnection', endpoint);
+    await event('payloadReceived', endpoint, {
+      'type': 'gameReconnect',
+      'reconnectToken': 'token-$player',
+    });
   }
 
   Future<void> ack(String from, Map<String, dynamic> record) =>

@@ -9,18 +9,26 @@ class ClassicState {
     required this.round,
     required this.phase,
     required Iterable<String> eliminated,
+    Iterable<String> forfeited = const [],
+    Iterable<String> unavailable = const [],
     this.holder,
     this.previousSender,
     this.winner,
-  }) : eliminated = List.unmodifiable(eliminated);
+  })  : eliminated = List.unmodifiable(eliminated),
+        forfeited = List.unmodifiable(forfeited),
+        unavailable = List.unmodifiable(unavailable);
 
   final int revision;
   final int round;
   final ClassicPhase phase;
   final List<String> eliminated;
+  final List<String> forfeited;
+  final List<String> unavailable;
   final String? holder;
   final String? previousSender;
   final String? winner;
+
+  bool get paused => unavailable.isNotEmpty;
 
   String? delayedRecipient(int activeCount) =>
       activeCount >= 4 ? previousSender : null;
@@ -31,6 +39,8 @@ class ClassicState {
         'round': round,
         'phase': phase.name,
         'eliminated': eliminated,
+        if (forfeited.isNotEmpty) 'forfeited': forfeited,
+        if (paused) 'unavailable': unavailable,
         if (holder != null) 'holder': holder!,
         if (previousSender != null) 'previousSender': previousSender!,
         if (winner != null) 'winner': winner!,
@@ -44,6 +54,8 @@ class ClassicState {
     final round = message['round'];
     final phase = ClassicPhase.values.asNameMap()[message['phase']];
     final eliminated = message['eliminated'];
+    final forfeited = message['forfeited'] ?? const [];
+    final unavailable = message['unavailable'] ?? const [];
     final holder = message['holder'];
     final previousSender = message['previousSender'];
     final winner = message['winner'];
@@ -55,6 +67,13 @@ class ClassicState {
         eliminated is! List ||
         eliminated.any((name) => !roster.contains(name)) ||
         eliminated.toSet().length != eliminated.length ||
+        forfeited is! List ||
+        forfeited.any((name) => !eliminated.contains(name)) ||
+        forfeited.toSet().length != forfeited.length ||
+        unavailable is! List ||
+        unavailable.any(
+            (name) => !roster.contains(name) || eliminated.contains(name)) ||
+        unavailable.toSet().length != unavailable.length ||
         (previousSender != null &&
             (!roster.contains(previousSender) ||
                 eliminated.contains(previousSender)))) {
@@ -66,7 +85,8 @@ class ClassicState {
       ClassicPhase.holding =>
         active.contains(holder) && holder != previousSender,
       ClassicPhase.elimination => eliminated.isNotEmpty && active.length >= 2,
-      ClassicPhase.winner => active.length == 1 && active.single == winner,
+      ClassicPhase.winner =>
+        unavailable.isEmpty && active.length == 1 && active.single == winner,
     };
     if (!valid) return null;
     return ClassicState(
@@ -74,6 +94,8 @@ class ClassicState {
       round: round,
       phase: phase,
       eliminated: eliminated.cast<String>(),
+      forfeited: forfeited.cast<String>(),
+      unavailable: unavailable.cast<String>(),
       holder: phase == ClassicPhase.holding ? holder as String : null,
       previousSender: previousSender as String?,
       winner: phase == ClassicPhase.winner ? winner as String : null,
@@ -95,6 +117,7 @@ class ClassicGame {
         _record = record;
 
   static const passBackDelay = Duration(seconds: 1);
+  static const reconnectWindow = Duration(seconds: 10);
 
   final List<String> _roster;
   final Random _random;
@@ -105,8 +128,11 @@ class ClassicGame {
   ClassicState? _pending;
   ClassicState? get pending => _pending;
   final _recordedBy = <String>{};
+  final _reconnectTimers = <String, Timer>{};
+  final _reconnectDeadlines = <String, Duration>{};
   Timer? _phaseTimer;
-  late Duration _deadline;
+  Duration? _deadline;
+  Duration? _pausedAt;
   late Duration _receivedAt;
 
   List<String> get _active =>
@@ -120,22 +146,23 @@ class ClassicGame {
       round: round,
       phase: ClassicPhase.countdown,
       eliminated: _state?.eliminated ?? [],
+      forfeited: _state?.forfeited ?? [],
     ));
   }
 
   void finishCountdown() {
-    if (_state!.phase != ClassicPhase.countdown) return;
+    if (_state!.phase != ClassicPhase.countdown || _state!.paused) return;
     final active = _active;
     final holder = active[_random.nextInt(active.length)];
     final duration = Duration(seconds: 15 + _random.nextInt(46));
     _receivedAt = _now();
-    _deadline = _receivedAt + duration;
-    _phaseTimer = Timer(duration, _explode);
+    _schedulePhase(duration, _explode);
     _confirm(ClassicState(
       revision: _state!.revision + 1,
       round: _state!.round,
       phase: ClassicPhase.holding,
       eliminated: _state!.eliminated,
+      forfeited: _state!.forfeited,
       holder: holder,
     ));
   }
@@ -143,6 +170,7 @@ class ClassicGame {
   bool pass(String sender, String recipient, int revision) {
     final state = _state!;
     if (state.phase != ClassicPhase.holding ||
+        state.paused ||
         state.revision != revision ||
         state.holder != sender ||
         sender == recipient ||
@@ -156,7 +184,7 @@ class ClassicGame {
           pending.holder == recipient;
     }
     final now = _now();
-    if (now >= _deadline ||
+    if (now >= _deadline! ||
         (state.delayedRecipient(_active.length) == recipient &&
             now < _receivedAt + passBackDelay)) {
       return false;
@@ -166,6 +194,7 @@ class ClassicGame {
       round: state.round,
       phase: ClassicPhase.holding,
       eliminated: state.eliminated,
+      forfeited: state.forfeited,
       holder: recipient,
       previousSender: sender,
     ));
@@ -174,7 +203,11 @@ class ClassicGame {
 
   void _explode() {
     final state = _state!;
-    if (_pending != null || state.phase != ClassicPhase.holding) return;
+    if (_pending != null ||
+        state.phase != ClassicPhase.holding ||
+        state.paused) {
+      return;
+    }
     final holder = state.holder!;
     final survivors = _active.where((name) => name != holder).toList();
     _propose(ClassicState(
@@ -184,15 +217,17 @@ class ClassicGame {
           ? ClassicPhase.winner
           : ClassicPhase.elimination,
       eliminated: [...state.eliminated, holder],
+      forfeited: state.forfeited,
       winner: survivors.length == 1 ? survivors.single : null,
     ));
   }
 
   void _propose(ClassicState state) {
     _pending = state;
-    _recordedBy
-      ..clear()
-      ..add(_roster.first);
+    _recordedBy.clear();
+    if (!state.forfeited.contains(_roster.first)) {
+      _recordedBy.add(_roster.first);
+    }
     _record(state);
   }
 
@@ -200,20 +235,24 @@ class ClassicGame {
     final recorded = _pending;
     if (recorded == null ||
         recorded.revision != revision ||
-        !_roster.contains(player)) {
+        !_roster.contains(player) ||
+        recorded.forfeited.contains(player)) {
       return;
     }
     _recordedBy.add(player);
-    if (_recordedBy.length <= _roster.length ~/ 2) return;
+    if (_recordedBy.length <=
+        (_roster.length - recorded.forfeited.length) ~/ 2) {
+      return;
+    }
     _pending = null;
     _receivedAt = _now();
     _confirm(recorded);
     if (recorded.phase == ClassicPhase.holding) {
-      if (_receivedAt >= _deadline) _explode();
+      if (_receivedAt >= _deadline!) _explode();
     } else {
       _phaseTimer?.cancel();
       if (recorded.phase == ClassicPhase.elimination) {
-        _phaseTimer = Timer(
+        _schedulePhase(
           const Duration(seconds: 2),
           () => _countDown(recorded.round + 1),
         );
@@ -221,10 +260,101 @@ class ClassicGame {
     }
   }
 
+  void setAvailable(String player, bool available) {
+    final state = _state!;
+    if (state.phase == ClassicPhase.winner || !_active.contains(player)) return;
+    final deadline = _reconnectDeadlines[player];
+    if (deadline != null && _now() >= deadline) {
+      _forfeit(player);
+      return;
+    }
+    if (available) {
+      if (deadline == null) return;
+      _removeReconnectTimer(player);
+    } else {
+      if (deadline != null) return;
+      _reconnectDeadlines[player] = _now() + reconnectWindow;
+      _reconnectTimers[player] = Timer(reconnectWindow, () => _forfeit(player));
+      if (!state.paused) {
+        _phaseTimer?.cancel();
+        _pausedAt = _now();
+        // A proposal without a majority leaves the confirmed holder in place.
+        _pending = null;
+        _recordedBy.clear();
+      }
+    }
+    _publishAvailability();
+  }
+
+  void _forfeit(String player) {
+    _removeReconnectTimer(player);
+    _publishAvailability(forfeit: player);
+  }
+
+  void _removeReconnectTimer(String player) {
+    _reconnectTimers.remove(player)?.cancel();
+    _reconnectDeadlines.remove(player);
+  }
+
+  void _publishAvailability({String? forfeit}) {
+    final state = _state!;
+    final survivors = _active.where((player) => player != forfeit).toList();
+    final winner = survivors.length == 1 ? survivors.single : null;
+    final newRound =
+        forfeit != null && forfeit == state.holder && winner == null;
+    final phase = winner != null
+        ? ClassicPhase.winner
+        : newRound
+            ? ClassicPhase.countdown
+            : state.phase;
+    if (winner != null) {
+      for (final player in _reconnectTimers.keys.toList()) {
+        _removeReconnectTimer(player);
+      }
+    }
+    if (newRound || winner != null) _deadline = null;
+    if (_reconnectTimers.isEmpty) {
+      final deadline = _deadline;
+      final pausedAt = _pausedAt!;
+      _pausedAt = null;
+      if (deadline != null && phase == ClassicPhase.holding) {
+        _receivedAt += _now() - pausedAt;
+        _schedulePhase(deadline - pausedAt, _explode);
+      } else if (deadline != null && phase == ClassicPhase.elimination) {
+        _schedulePhase(deadline - pausedAt, () => _countDown(state.round + 1));
+      }
+    }
+    _confirm(ClassicState(
+      revision: state.revision + 1,
+      round: state.round + (newRound ? 1 : 0),
+      phase: phase,
+      eliminated: [...state.eliminated, if (forfeit != null) forfeit],
+      forfeited: [...state.forfeited, if (forfeit != null) forfeit],
+      unavailable: _reconnectTimers.keys,
+      holder: phase == ClassicPhase.holding ? state.holder : null,
+      previousSender:
+          phase == ClassicPhase.holding && state.previousSender != forfeit
+              ? state.previousSender
+              : null,
+      winner: winner,
+    ));
+  }
+
+  void _schedulePhase(Duration remaining, void Function() callback) {
+    _phaseTimer?.cancel();
+    _deadline = _now() + remaining;
+    _phaseTimer = Timer(remaining, callback);
+  }
+
   void _confirm(ClassicState state) {
     _state = state;
     _publish(state);
   }
 
-  void dispose() => _phaseTimer?.cancel();
+  void dispose() {
+    _phaseTimer?.cancel();
+    for (final timer in _reconnectTimers.values) {
+      timer.cancel();
+    }
+  }
 }

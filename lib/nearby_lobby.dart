@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/services.dart';
@@ -15,7 +14,7 @@ class NearbyLobby {
   final _nearby = NearbyCross();
 
   NearbyLobby({
-    required void Function(String id, String name) found,
+    required void Function(String id, String name, String lobbyId) found,
     required void Function(String id) lost,
     required void Function(String id) connected,
     required void Function(String id) disconnected,
@@ -23,12 +22,21 @@ class NearbyLobby {
     required void Function(String id, Map<String, dynamic> data) received,
   }) {
     _listen(NearbyCrossMethods.onEndpointFound, (id, args) {
-      final name = args['endpointName'];
-      if (name is Uint8List) found(id, utf8.decode(name, allowMalformed: true));
+      final bytes = args['endpointName'];
+      if (bytes is! Uint8List) return;
+      final advertisement = utf8.decode(bytes, allowMalformed: true);
+      final lobbyPrefix = RegExp(r'^HP:([A-Za-z0-9_-]{32})\|');
+      final match = lobbyPrefix.firstMatch(advertisement);
+      if (match != null) {
+        found(id, advertisement.substring(match.end), match[1]!);
+      } else {
+        found(id, advertisement, advertisement);
+      }
     });
     _listen(NearbyCrossMethods.onEndpointLost, (id, _) => lost(id));
     _listen(NearbyCrossMethods.successfulConnection, (id, _) => connected(id));
-    _listen(NearbyCrossMethods.endpointDisconnected, (id, _) => disconnected(id));
+    _listen(
+        NearbyCrossMethods.endpointDisconnected, (id, _) => disconnected(id));
     _listen(NearbyCrossMethods.connectionRejected, (id, _) => rejected(id));
     _listen(NearbyCrossMethods.payloadReceived, (id, args) {
       final bytes = args['message'];
@@ -50,7 +58,8 @@ class NearbyLobby {
       final args = call.arguments;
       if (args is! Map) return;
       final raw = args['endpointId'];
-      final id = raw is Uint8List ? utf8.decode(raw, allowMalformed: true) : raw;
+      final id =
+          raw is Uint8List ? utf8.decode(raw, allowMalformed: true) : raw;
       if (id is String) callback(id, args);
     });
   }
@@ -72,11 +81,11 @@ class NearbyLobby {
     }
   }
 
-  Future<void> advertise(String host) async {
+  Future<void> advertise(String host, String lobbyId) async {
     await _requestPermissions();
     await _nearby.advertise(
       serviceId,
-      Uint8List.fromList(utf8.encode(host)),
+      Uint8List.fromList(utf8.encode('HP:$lobbyId|$host')),
       false,
       _strategy,
     );

@@ -1,18 +1,23 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'classic_game.dart';
 import 'lobby.dart';
 import 'lobby_session.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  final session = LobbySession();
+  final session =
+      LobbySession(preferences: await SharedPreferences.getInstance());
   runApp(MaterialApp(
     title: 'Hot Potato',
     theme: ThemeData(colorSchemeSeed: Colors.deepOrange),
     home: LobbyPage(session: session),
   ));
+  unawaited(session.restoreGame());
 }
 
 class LobbyPage extends StatefulWidget {
@@ -24,11 +29,23 @@ class LobbyPage extends StatefulWidget {
   State<LobbyPage> createState() => _LobbyPageState();
 }
 
-class _LobbyPageState extends State<LobbyPage> {
+class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
   final _nickname = TextEditingController();
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    widget.session.setForeground(state == AppLifecycleState.resumed);
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _nickname.dispose();
     super.dispose();
   }
@@ -125,6 +142,8 @@ class _LobbyPageState extends State<LobbyPage> {
                     onPressed: session.browse,
                     child: const Text('Find nearby lobbies'),
                   ),
+                ] else if (session.reconnecting) ...[
+                  const Text('Reconnecting to the Host…'),
                 ] else if (game != null) ...[
                   _ClassicGameView(session: session, game: game),
                 ] else if (snapshot != null) ...[
@@ -195,15 +214,18 @@ class _ClassicGameView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final localHolds = game.holder == session.localPlayer;
-    final headline = switch (game.phase) {
-      ClassicPhase.countdown => session.countdown == 0
-          ? 'Waiting for players…'
-          : '${session.countdown}',
-      ClassicPhase.holding =>
-        localHolds ? 'You have the bomb!' : '${game.holder} has the bomb!',
-      ClassicPhase.elimination => 'Round ${game.round} over',
-      ClassicPhase.winner => '${game.winner} wins!',
-    };
+    final headline = game.paused
+        ? 'Waiting for ${game.unavailable.join(', ')} to return…'
+        : switch (game.phase) {
+            ClassicPhase.countdown => session.countdown == 0
+                ? 'Waiting for players…'
+                : '${session.countdown}',
+            ClassicPhase.holding => localHolds
+                ? 'You have the bomb!'
+                : '${game.holder} has the bomb!',
+            ClassicPhase.elimination => 'Round ${game.round} over',
+            ClassicPhase.winner => '${game.winner} wins!',
+          };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -212,8 +234,12 @@ class _ClassicGameView extends StatelessWidget {
           Text('Round ${game.round}'),
         Text(headline, style: Theme.of(context).textTheme.headlineMedium),
         for (final name in game.eliminated.reversed)
-          Text('$name was eliminated.'),
-        if (localHolds && game.phase == ClassicPhase.holding) ...[
+          Text(game.forfeited.contains(name)
+              ? '$name forfeited.'
+              : '$name was eliminated.'),
+        if (localHolds &&
+            !game.paused &&
+            game.phase == ClassicPhase.holding) ...[
           const SizedBox(height: 16),
           Text(session.passing ? 'Passing…' : 'Pass to'),
           for (final name in session.activePlayers)

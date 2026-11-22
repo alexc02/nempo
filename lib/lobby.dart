@@ -36,7 +36,8 @@ class LobbySnapshot {
 class Lobby {
   Lobby.create(String host, {String? code})
       : host = host.trim(),
-        code = code ?? Random.secure().nextInt(1000000).toString().padLeft(6, '0') {
+        code = code ??
+            Random.secure().nextInt(1000000).toString().padLeft(6, '0') {
     if (!validNickname(host)) throw ArgumentError.value(host, 'host');
   }
 
@@ -58,6 +59,17 @@ class Lobby {
 
   Iterable<String> get guests => _guests.keys;
   String? guestName(String endpoint) => _guests[endpoint];
+
+  void reconnect(String player, String endpoint) {
+    final guests = {
+      for (final entry in _guests.entries)
+        (entry.value == player ? endpoint : entry.key): entry.value,
+    };
+    _guests
+      ..clear()
+      ..addAll(guests);
+  }
+
   bool get canStart => !_started && _guests.length + 1 >= minimumPlayers;
 
   String? join(String endpoint, String code, String nickname) {

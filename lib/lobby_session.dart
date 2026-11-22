@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'classic_game.dart';
 import 'lobby.dart';
@@ -10,23 +12,38 @@ import 'nearby_lobby.dart';
 enum LobbyScreen { home, hosting, browsing }
 
 class LobbySession extends ChangeNotifier {
-  LobbySession({Random? gameRandom, Duration Function()? gameTime})
-      : _gameRandom = gameRandom ?? Random() {
+  LobbySession({
+    Random? gameRandom,
+    Duration Function()? gameTime,
+    SharedPreferences? preferences,
+  })  : _gameRandom = gameRandom ?? Random(),
+        _preferences = preferences {
     final clock = Stopwatch()..start();
     _gameTime = gameTime ?? (() => clock.elapsed);
     _nearby = NearbyLobby(
-      found: (id, name) {
+      found: (id, name, lobbyId) {
         if (screen != LobbyScreen.browsing) return;
         _discovered[id] = name;
+        _discoveredLobbyIds[id] = lobbyId;
+        if (reconnecting &&
+            lobbyId == _guestIdentity?.lobbyId &&
+            !_connections.contains(_hostEndpoint)) {
+          if (_hostEndpoint != id) _reconnectAttemptAt = null;
+          _hostEndpoint = id;
+          _connectForReturn();
+        }
         notifyListeners();
       },
       lost: (id) {
+        _discoveredLobbyIds.remove(id);
         if (_discovered.remove(id) != null) notifyListeners();
       },
       connected: _connected,
       disconnected: _disconnected,
       rejected: (id) {
-        if (_hostEndpoint == id && _remoteSnapshot == null) {
+        if (_hostEndpoint == id && _reconnecting != null) {
+          _retryReconnect();
+        } else if (_hostEndpoint == id && _remoteSnapshot == null) {
           _finishJoin('Could not connect to the Host.');
         }
       },
@@ -35,8 +52,11 @@ class LobbySession extends ChangeNotifier {
   }
 
   static const _joinTimeout = Duration(seconds: 15);
+  static const _savedGuestKey = 'classicGuest';
   late final NearbyLobby _nearby;
+  final SharedPreferences? _preferences;
   final _discovered = <String, String>{};
+  final _discoveredLobbyIds = <String, String>{};
   final _connections = <String>{};
   final _admissionTimers = <String, Timer>{};
   final _unconfirmedRoster = <String>{};
@@ -56,11 +76,24 @@ class LobbySession extends ChangeNotifier {
   final _unconfirmedGame = <String>{};
   Timer? _gameRetry;
   Timer? _passBackTimer;
+  Duration? _passBackDeadline;
+  Duration _passBackRemaining = Duration.zero;
   Timer? _countdownTimer;
+  Duration _countdownRemaining = Duration.zero;
+  Duration? _countdownDeadline;
   int _countdown = 0;
   _PassRequest? _passRequest;
   int _requestId = 0;
   String? _localPlayer;
+  _GuestIdentity? _guestIdentity;
+  final _reconnectPlayers = <String, String>{};
+  Timer? _reconnecting;
+  Timer? _reconnectRetry;
+  Duration? _reconnectAttemptAt;
+  bool _foreground = true;
+  int _presenceSequence = 0;
+  bool _presencePending = false;
+  final _guestPresenceSequences = <String, int>{};
 
   LobbyScreen screen = LobbyScreen.home;
   String? error;
@@ -74,6 +107,10 @@ class LobbySession extends ChangeNotifier {
   String? get localPlayer => _localPlayer;
   int get countdown => _countdown;
   bool get passing => _passRequest != null;
+  bool get reconnecting => _reconnecting != null;
+  Iterable<String> get _connectedGuests => _lobby!.guests.where((endpoint) =>
+      _connections.contains(endpoint) &&
+      !_admissionTimers.containsKey(endpoint));
   List<String> get activePlayers => [
         for (final name in snapshot?.players ?? <String>[])
           if (!(_confirmedGame?.eliminated.contains(name) ?? false)) name,
@@ -84,6 +121,9 @@ class LobbySession extends ChangeNotifier {
     final active = activePlayers;
     return state != null &&
         state.phase == ClassicPhase.holding &&
+        !state.paused &&
+        !reconnecting &&
+        _foreground &&
         state.holder == _localPlayer &&
         !passing &&
         recipient != _localPlayer &&
@@ -103,7 +143,8 @@ class LobbySession extends ChangeNotifier {
     }
     _lobby = Lobby.create(nickname);
     _localPlayer = _lobby!.host;
-    await _open(LobbyScreen.hosting, () => _nearby.advertise(_lobby!.host));
+    await _open(LobbyScreen.hosting,
+        () => _nearby.advertise(_lobby!.host, _newToken()));
   }
 
   Future<void> browse() => _open(LobbyScreen.browsing, _nearby.discover);
@@ -121,6 +162,7 @@ class LobbySession extends ChangeNotifier {
       _lobby = null;
       _localPlayer = null;
       _discovered.clear();
+      _discoveredLobbyIds.clear();
       screen = LobbyScreen.home;
       error =
           'Nearby could not start. Check Bluetooth, Wi-Fi, and permissions.';
@@ -142,7 +184,15 @@ class LobbySession extends ChangeNotifier {
     }
     _hostEndpoint = endpoint;
     _localPlayer = nickname.trim();
-    _joinRequest = {'type': 'join', 'nickname': nickname.trim(), 'code': code};
+    final token = _newToken();
+    _guestIdentity =
+        _GuestIdentity(_discoveredLobbyIds[endpoint]!, nickname.trim(), token);
+    _joinRequest = {
+      'type': 'join',
+      'nickname': nickname.trim(),
+      'code': code,
+      'reconnectToken': token,
+    };
     final attempt = Timer(
       _joinTimeout,
       () => _finishJoin('The Host did not respond.'),
@@ -168,10 +218,12 @@ class LobbySession extends ChangeNotifier {
   void _finishJoin(String message, {bool disconnect = true}) {
     final endpoint = _hostEndpoint;
     _hostEndpoint = null;
+    _connections.remove(endpoint);
     _clearJoinAttempt();
     _remoteSnapshot = null;
     _localPlayer = null;
     _clearGame();
+    _forgetGuest();
     error = message;
     if (disconnect && endpoint != null) unawaited(_disconnect(endpoint));
     notifyListeners();
@@ -179,7 +231,7 @@ class LobbySession extends ChangeNotifier {
 
   void _connected(String endpoint) {
     if (_lobby != null) {
-      _connections.add(endpoint);
+      if (!_connections.add(endpoint)) return;
       _admissionTimers.putIfAbsent(
           endpoint,
           () => Timer(_joinTimeout, () {
@@ -189,7 +241,11 @@ class LobbySession extends ChangeNotifier {
       return;
     }
     final request = _joinRequest;
-    if (_hostEndpoint == endpoint && request != null) {
+    if (_hostEndpoint == endpoint && reconnecting) {
+      _connections.add(endpoint);
+      _sendReconnect();
+    } else if (_hostEndpoint == endpoint && request != null) {
+      _connections.add(endpoint);
       _joinRequest = null;
       unawaited(_sendJoin(endpoint, request, _joining!));
     } else if (_hostEndpoint != endpoint) {
@@ -213,20 +269,37 @@ class LobbySession extends ChangeNotifier {
 
   void _disconnected(String endpoint) {
     _connections.remove(endpoint);
+    _guestPresenceSequences.remove(endpoint);
     _unconfirmedRoster.remove(endpoint);
     _unconfirmedGame.remove(endpoint);
+    final player = _lobby?.guestName(endpoint);
+    if (player != null) _game?.setAvailable(player, false);
     _startBombWhenReady();
     _stopRosterRetryIfConfirmed();
     _admissionTimers.remove(endpoint)?.cancel();
-    if (_lobby?.leave(endpoint) ?? false) _publishRoster();
+    if (_lobby?.leave(endpoint) ?? false) {
+      _reconnectPlayers.removeWhere((_, name) => name == player);
+      _publishRoster();
+    }
     if (_hostEndpoint == endpoint) {
-      _finishJoin('Disconnected from the Host.', disconnect: false);
+      if (reconnecting) {
+        _retryReconnect();
+      } else if ((_remoteSnapshot?.started ?? false) &&
+          _guestIdentity != null) {
+        _beginReconnect();
+      } else {
+        _finishJoin('Disconnected from the Host.', disconnect: false);
+      }
     }
   }
 
   void _received(String endpoint, Map<String, dynamic> message) {
     final lobby = _lobby;
     if (lobby != null && _connections.contains(endpoint)) {
+      if (message['type'] == 'gameReconnect') {
+        _rejoinGuest(endpoint, message['reconnectToken']);
+        return;
+      }
       if (message['type'] == 'rosterAck') {
         if (message['revision'] == lobby.snapshot.revision) {
           _unconfirmedRoster.remove(endpoint);
@@ -234,17 +307,27 @@ class LobbySession extends ChangeNotifier {
         }
         return;
       }
-      if (_receiveGameFromGuest(endpoint, message)) return;
+      if (!_admissionTimers.containsKey(endpoint) &&
+          _receiveGameFromGuest(endpoint, message)) return;
       final code = message['code'];
       final nickname = message['nickname'];
       if (message['type'] != 'join' || code is! String || nickname is! String) {
         return;
       }
-      final reason = lobby.join(endpoint, code, nickname);
+      final reason = lobby.snapshot.started
+          ? 'The game has started.'
+          : lobby.join(endpoint, code, nickname);
       if (reason != null) {
         unawaited(
             _sendRoster(endpoint, {'type': 'rejected', 'reason': reason}));
       } else {
+        final token = message['reconnectToken'];
+        if (token is String && token.length <= 64) {
+          final player = lobby.guestName(endpoint)!;
+          if (!_reconnectPlayers.containsValue(player)) {
+            _reconnectPlayers.putIfAbsent(token, () => player);
+          }
+        }
         _admissionTimers.remove(endpoint)?.cancel();
         _publishRoster();
       }
@@ -252,7 +335,13 @@ class LobbySession extends ChangeNotifier {
     }
 
     if (_hostEndpoint != endpoint) return;
-    if (joining && message['type'] == 'rejected') {
+    if (reconnecting) {
+      if (message['type'] == 'gameRejoined')
+        _acceptReconnect(endpoint, message);
+      if (message['type'] == 'gameReconnectRejected') {
+        _finishJoin('Could not return to the game.');
+      }
+    } else if (joining && message['type'] == 'rejected') {
       final reason = message['reason'];
       _finishJoin(reason is String ? reason : 'The Host declined the request.');
     } else if (message['type'] == 'roster') {
@@ -261,6 +350,15 @@ class LobbySession extends ChangeNotifier {
       if (incoming.revision > (_remoteSnapshot?.revision ?? -1)) {
         _remoteSnapshot = incoming;
         _clearJoinAttempt();
+        if (incoming.started) {
+          _saveGuest();
+          if (!_foreground) {
+            _presenceSequence++;
+            _presencePending = true;
+            _sendPresence();
+            _retryGame();
+          }
+        }
         notifyListeners();
       }
       unawaited(_sendRoster(endpoint, {
@@ -270,6 +368,185 @@ class LobbySession extends ChangeNotifier {
     } else if (_remoteSnapshot?.started ?? false) {
       _receiveGameFromHost(endpoint, message);
     }
+  }
+
+  void setForeground(bool foreground) {
+    if (_foreground == foreground) return;
+    _foreground = foreground;
+    final player = _localPlayer;
+    if (_game != null && player != null) {
+      _game!.setAvailable(player, foreground);
+    } else if (reconnecting) {
+      if (foreground) _connectForReturn();
+    } else if (_remoteSnapshot?.started ?? false) {
+      _presenceSequence++;
+      _presencePending = true;
+      _sendPresence();
+      _retryGame();
+    }
+  }
+
+  void _sendPresence() {
+    final host = _hostEndpoint;
+    if (host == null || reconnecting) return;
+    unawaited(_sendGame(host, {
+      'type': 'gamePresence',
+      'available': _foreground,
+      'sequence': _presenceSequence,
+    }));
+  }
+
+  Future<void> restoreGame() async {
+    final saved = _preferences?.getStringList(_savedGuestKey);
+    if (saved == null || saved.length != 3 || screen != LobbyScreen.home)
+      return;
+    _guestIdentity = _GuestIdentity(saved[0], saved[1], saved[2]);
+    _localPlayer = saved[1];
+    _beginReconnect();
+    await browse();
+    if (screen == LobbyScreen.home) _finishJoin('Could not find the Host.');
+  }
+
+  void _saveGuest() {
+    final identity = _guestIdentity;
+    final preferences = _preferences;
+    if (identity == null || preferences == null) return;
+    unawaited(preferences.setStringList(
+        _savedGuestKey, [identity.lobbyId, identity.player, identity.token]));
+  }
+
+  void _forgetGuest() {
+    _guestIdentity = null;
+    final preferences = _preferences;
+    if (preferences != null) unawaited(preferences.remove(_savedGuestKey));
+  }
+
+  void _beginReconnect() {
+    _passRequest = null;
+    _presencePending = false;
+    _reconnecting = Timer(
+      ClassicGame.reconnectWindow,
+      () => _finishJoin('The reconnect window expired.'),
+    );
+    _reconnectRetry = Timer.periodic(
+      const Duration(milliseconds: 500),
+      (_) => _connectForReturn(),
+    );
+    _connectForReturn();
+    notifyListeners();
+  }
+
+  void _findReconnectHost() {
+    if (!reconnecting || _hostEndpoint != null) return;
+    for (final entry in _discoveredLobbyIds.entries) {
+      if (entry.value == _guestIdentity?.lobbyId) {
+        _hostEndpoint = entry.key;
+        _connectForReturn();
+        return;
+      }
+    }
+  }
+
+  void _connectForReturn() {
+    final endpoint = _hostEndpoint;
+    if (!reconnecting || !_foreground) return;
+    if (endpoint == null) {
+      _findReconnectHost();
+    } else if (_connections.contains(endpoint)) {
+      _sendReconnect();
+    } else if (_reconnectAttemptAt == null ||
+        _gameTime() - _reconnectAttemptAt! >= const Duration(seconds: 2)) {
+      if (_reconnectAttemptAt != null && !_discovered.containsKey(endpoint)) {
+        _retryReconnect();
+        return;
+      }
+      _reconnectAttemptAt = _gameTime();
+      unawaited(_nearby
+          .connect(endpoint)
+          .then<void>((_) {}, onError: (Object _) => _retryReconnect()));
+    }
+  }
+
+  void _retryReconnect() {
+    _reconnectAttemptAt = null;
+    if (!reconnecting) return;
+    final endpoint = _hostEndpoint;
+    if (endpoint != null && !_discovered.containsKey(endpoint)) {
+      _hostEndpoint = null;
+    }
+  }
+
+  void _sendReconnect() {
+    _reconnectAttemptAt = null;
+    if (!_foreground) return;
+    unawaited(_sendGame(_hostEndpoint!, {
+      'type': 'gameReconnect',
+      'reconnectToken': _guestIdentity!.token,
+    }));
+  }
+
+  void _rejoinGuest(String endpoint, Object? token) {
+    final game = _game;
+    final player = _reconnectPlayers[token];
+    final lobby = _lobby!;
+    final connectedPlayer = lobby.guestName(endpoint);
+    if (game == null ||
+        player == null ||
+        (connectedPlayer != null && connectedPlayer != player) ||
+        !lobby.snapshot.players.contains(player) ||
+        _confirmedGame!.forfeited.contains(player)) {
+      unawaited(_sendGame(endpoint, {'type': 'gameReconnectRejected'}));
+      return;
+    }
+    final previous =
+        lobby.guests.firstWhere((id) => lobby.guestName(id) == player);
+    if (previous != endpoint) {
+      _connections.remove(previous);
+      _unconfirmedGame.remove(previous);
+      _unconfirmedRoster.remove(previous);
+      _guestPresenceSequences.remove(previous);
+      lobby.reconnect(player, endpoint);
+      unawaited(_disconnect(previous));
+    }
+    final admission = _admissionTimers.remove(endpoint);
+    if (admission != null) {
+      admission.cancel();
+      _guestPresenceSequences.remove(endpoint);
+      game.setAvailable(player, true);
+    }
+    if (_confirmedGame!.forfeited.contains(player)) {
+      unawaited(_sendGame(endpoint, {'type': 'gameReconnectRejected'}));
+      return;
+    }
+    unawaited(_sendGame(endpoint, {
+      'type': 'gameRejoined',
+      'roster': lobby.snapshot.toJson(),
+      'state': _confirmedGame!.toJson('gameState'),
+    }));
+  }
+
+  void _acceptReconnect(String endpoint, Map<String, dynamic> message) {
+    final roster = message['roster'];
+    final state = message['state'];
+    if (roster is! Map<String, dynamic> || state is! Map<String, dynamic>)
+      return;
+    final snapshot = LobbySnapshot.fromJson(roster);
+    if (snapshot == null ||
+        !snapshot.started ||
+        !snapshot.players.contains(_localPlayer) ||
+        ClassicState.fromJson(state, snapshot.players) == null) return;
+    _remoteSnapshot = snapshot;
+    _clearReconnect();
+    _receiveGameFromHost(endpoint, state);
+    notifyListeners();
+  }
+
+  void _clearReconnect() {
+    _reconnecting?.cancel();
+    _reconnecting = null;
+    _reconnectRetry?.cancel();
+    _reconnectRetry = null;
+    _reconnectAttemptAt = null;
   }
 
   void start() {
@@ -309,6 +586,22 @@ class LobbySession extends ChangeNotifier {
     final player = _lobby!.guestName(endpoint);
     final revision = message['revision'];
     switch (message['type']) {
+      case 'gamePresence':
+        final available = message['available'];
+        final sequence = message['sequence'];
+        if (game != null &&
+            player != null &&
+            available is bool &&
+            sequence is int) {
+          if (sequence > (_guestPresenceSequences[endpoint] ?? 0)) {
+            _guestPresenceSequences[endpoint] = sequence;
+            game.setAvailable(player, available);
+          }
+          unawaited(_sendGame(endpoint, {
+            'type': 'gamePresenceAck',
+            'sequence': sequence,
+          }));
+        }
       case 'gameRecordAck':
         if (game != null && player != null && revision is int) {
           game.acknowledge(player, revision);
@@ -344,6 +637,10 @@ class LobbySession extends ChangeNotifier {
 
   void _receiveGameFromHost(String endpoint, Map<String, dynamic> message) {
     final type = message['type'];
+    if (type == 'gamePresenceAck') {
+      if (message['sequence'] == _presenceSequence) _presencePending = false;
+      return;
+    }
     if (type == 'gamePassRejected') {
       if (_passRequest != null && _passRequest!.id == message['requestId']) {
         _passRequest = null;
@@ -372,7 +669,8 @@ class LobbySession extends ChangeNotifier {
         }
         _showConfirmedGame(state);
       }
-      if (state.phase != ClassicPhase.countdown ||
+      if (state.paused ||
+          state.phase != ClassicPhase.countdown ||
           state.revision < confirmedRevision ||
           _countdown == 0) {
         _ackGameState(endpoint, state);
@@ -387,26 +685,33 @@ class LobbySession extends ChangeNotifier {
     }));
   }
 
-  void _startCountdown(ClassicState state) {
-    _countdown = 3;
-    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      _countdown--;
-      if (_countdown == 0) {
-        timer.cancel();
-        _countdownTimer = null;
-        final host = _hostEndpoint;
-        if (host != null) {
-          _ackGameState(host, state);
-        } else {
-          _startBombWhenReady();
-        }
+  void _tickCountdown(ClassicState state) {
+    final remaining = _countdownDeadline! - _gameTime();
+    _countdownTimer = null;
+    if (remaining <= Duration.zero) {
+      _countdownRemaining = Duration.zero;
+      _countdownDeadline = null;
+      _countdown = 0;
+      final host = _hostEndpoint;
+      if (host != null) {
+        _ackGameState(host, state);
+      } else {
+        _startBombWhenReady();
       }
+      return;
+    }
+    _countdown =
+        (remaining.inMicroseconds / Duration.microsecondsPerSecond).ceil();
+    final nextTick = remaining - Duration(seconds: _countdown - 1);
+    _countdownTimer = Timer(nextTick, () {
+      _tickCountdown(state);
       notifyListeners();
     });
   }
 
   void _startBombWhenReady() {
     if (_confirmedGame?.phase == ClassicPhase.countdown &&
+        !_confirmedGame!.paused &&
         _countdown == 0 &&
         _unconfirmedGame.isEmpty) {
       _game?.finishCountdown();
@@ -414,28 +719,67 @@ class LobbySession extends ChangeNotifier {
   }
 
   void _showConfirmedGame(ClassicState state) {
+    final previous = _confirmedGame;
     _confirmedGame = state;
     _countdownTimer?.cancel();
     _countdownTimer = null;
-    _countdown = 0;
-    if (state.phase == ClassicPhase.countdown) _startCountdown(state);
+    final deadline = _countdownDeadline;
+    _countdownDeadline = null;
+    if (state.phase == ClassicPhase.countdown) {
+      if (previous?.phase != ClassicPhase.countdown ||
+          previous?.round != state.round) {
+        _countdownRemaining = const Duration(seconds: 3);
+        _countdown = 3;
+      } else if (deadline != null) {
+        _countdownRemaining = deadline - _gameTime();
+      }
+      if (!state.paused && _countdownRemaining > Duration.zero) {
+        _countdownDeadline = _gameTime() + _countdownRemaining;
+        _tickCountdown(state);
+      } else if (_countdownRemaining <= Duration.zero) {
+        _countdown = 0;
+      }
+    } else {
+      _countdown = 0;
+      _countdownRemaining = Duration.zero;
+    }
     _passRequest = null;
+    _updatePassBack(previous, state);
+    notifyListeners();
+  }
+
+  void _updatePassBack(ClassicState? previous, ClassicState state) {
     _passBackTimer?.cancel();
     _passBackTimer = null;
-    if (state.holder == _localPlayer &&
-        state.delayedRecipient(activePlayers.length) != null) {
-      _passBackTimer = Timer(ClassicGame.passBackDelay, () {
+    final deadline = _passBackDeadline;
+    _passBackDeadline = null;
+    final recipient = state.delayedRecipient(activePlayers.length);
+    if (state.holder != _localPlayer || recipient == null) {
+      _passBackRemaining = Duration.zero;
+      return;
+    }
+    if (previous?.holder != state.holder ||
+        previous?.previousSender != recipient ||
+        previous?.round != state.round) {
+      _passBackRemaining = ClassicGame.passBackDelay;
+    } else if (deadline != null) {
+      _passBackRemaining = deadline - _gameTime();
+    }
+    if (!state.paused && _passBackRemaining > Duration.zero) {
+      _passBackDeadline = _gameTime() + _passBackRemaining;
+      _passBackTimer = Timer(_passBackRemaining, () {
+        _passBackDeadline = null;
+        _passBackRemaining = Duration.zero;
         _passBackTimer = null;
         notifyListeners();
       });
     }
-    notifyListeners();
   }
 
   void _publishGame(ClassicState state) {
     _unconfirmedGame
       ..clear()
-      ..addAll(_lobby!.guests.where(_connections.contains));
+      ..addAll(_connectedGuests);
     _showConfirmedGame(state);
     _sendGameState(state);
     _retryGame();
@@ -450,7 +794,7 @@ class LobbySession extends ChangeNotifier {
 
   void _sendGameRecord(ClassicState state) {
     final message = state.toJson('gameRecord');
-    for (final endpoint in _lobby!.guests.where(_connections.contains)) {
+    for (final endpoint in _connectedGuests) {
       unawaited(_sendGame(endpoint, message));
     }
   }
@@ -460,13 +804,17 @@ class LobbySession extends ChangeNotifier {
       final record = _game?.pending;
       final request = _passRequest;
       final host = _hostEndpoint;
-      if (_unconfirmedGame.isEmpty && record == null && request == null) {
+      if (_unconfirmedGame.isEmpty &&
+          record == null &&
+          request == null &&
+          !_presencePending) {
         timer.cancel();
         _gameRetry = null;
         return;
       }
       if (_unconfirmedGame.isNotEmpty) _sendGameState(_confirmedGame!);
       if (record != null) _sendGameRecord(record);
+      if (_presencePending) _sendPresence();
       if (request != null && host != null)
         unawaited(_sendGame(host, request.toJson()));
     });
@@ -490,10 +838,18 @@ class LobbySession extends ChangeNotifier {
     _gameRetry = null;
     _passBackTimer?.cancel();
     _passBackTimer = null;
+    _passBackDeadline = null;
+    _passBackRemaining = Duration.zero;
     _countdownTimer?.cancel();
     _countdownTimer = null;
+    _countdownDeadline = null;
+    _countdownRemaining = Duration.zero;
     _countdown = 0;
     _passRequest = null;
+    _clearReconnect();
+    _presencePending = false;
+    _guestPresenceSequences.clear();
+    _reconnectPlayers.clear();
   }
 
   void _publishRoster() {
@@ -557,6 +913,7 @@ class LobbySession extends ChangeNotifier {
       if (_hostEndpoint != null) _hostEndpoint!
     };
     _clearGame();
+    _forgetGuest();
     _localPlayer = null;
     _lobby = null;
     _remoteSnapshot = null;
@@ -570,6 +927,7 @@ class LobbySession extends ChangeNotifier {
     }
     _admissionTimers.clear();
     _discovered.clear();
+    _discoveredLobbyIds.clear();
     error = null;
     notifyListeners();
     try {
@@ -585,12 +943,26 @@ class LobbySession extends ChangeNotifier {
       error = 'Nearby could not stop cleanly. Restart the app if needed.';
     } finally {
       _discovered.clear();
+      _discoveredLobbyIds.clear();
       _listening = false;
       screen = LobbyScreen.home;
       busy = false;
       notifyListeners();
     }
   }
+}
+
+String _newToken() {
+  final random = Random.secure();
+  return base64UrlEncode(List.generate(24, (_) => random.nextInt(256)));
+}
+
+class _GuestIdentity {
+  const _GuestIdentity(this.lobbyId, this.player, this.token);
+
+  final String lobbyId;
+  final String player;
+  final String token;
 }
 
 class _PassRequest {
