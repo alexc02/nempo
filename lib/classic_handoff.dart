@@ -39,26 +39,46 @@ class GameFrame {
 }
 
 class RecoveryReport {
-  const RecoveryReport(this.confirmed, this.recorded, this.clock);
+  const RecoveryReport(
+      this.confirmed, this.recorded, this.clock, this.recordWitnesses);
 
   final GameFrame confirmed;
   final GameFrame? recorded;
   final GameFrame? clock;
+  final Map<int, Set<String>> recordWitnesses;
 
   Map<String, Object> toJson() => {
         'confirmed': confirmed.toJson('frame'),
         if (recorded != null) 'recorded': recorded!.toJson('frame'),
         if (clock != null) 'clock': clock!.toJson('frame'),
+        'recordWitnesses': {
+          for (final entry in recordWitnesses.entries)
+            entry.key.toString(): entry.value.toList(),
+        },
       };
 
   static RecoveryReport? fromJson(
       Map<String, dynamic> message, List<String> roster) {
     final confirmed = GameFrame.fromJson(message['confirmed'], roster);
     if (confirmed == null) return null;
+    final witnesses = <int, Set<String>>{};
+    final rawWitnesses = message['recordWitnesses'];
+    if (rawWitnesses is Map<String, dynamic>) {
+      for (final entry in rawWitnesses.entries) {
+        final revision = int.tryParse(entry.key);
+        final voters = entry.value;
+        if (revision != null &&
+            voters is List &&
+            voters.every(roster.contains)) {
+          witnesses[revision] = voters.cast<String>().toSet();
+        }
+      }
+    }
     return RecoveryReport(
       confirmed,
       GameFrame.fromJson(message['recorded'], roster),
       GameFrame.fromJson(message['clock'], roster),
+      witnesses,
     );
   }
 }
@@ -91,14 +111,15 @@ class ClassicHandoff {
     for (final player in members) {
       if (player == previousHost || !reports.containsKey(player)) continue;
       if (first == null ||
-          reports[player]!.confirmed.compareTo(reports[first]!.confirmed) > 0) {
+          reports[player]!.confirmed.state.revision >
+              reports[first]!.confirmed.state.revision) {
         first = player;
       }
     }
     return first;
   }
 
-  GameFrame recovered() {
+  GameFrame? recovered() {
     var frame = latest;
     // The previous Host recorded each proposal before broadcasting it. Its
     // report may already be present, so count that vote at most once.
@@ -112,10 +133,49 @@ class ClassicHandoff {
         evidence.voters.add(entry.key);
       }
     }
+    final uncertain = members
+        .where(
+            (player) => player != previousHost && !reports.containsKey(player))
+        .toSet();
     for (final evidence in records.values) {
-      if (evidence.voters.length >= majority &&
-          evidence.frame.compareTo(frame) > 0) {
+      final isGameRecord =
+          evidence.frame.state.revision > latest.state.revision;
+      if (isGameRecord) {
+        for (final report in reports.values) {
+          evidence.voters.addAll(
+            (report.recordWitnesses[evidence.frame.state.revision] ?? {})
+                .where(members.contains),
+          );
+        }
+      }
+      final confirmed = evidence.voters.length >= majority;
+      // Wait for another report when some unavailable voters could have
+      // supplied the decisive votes. Guessing can lose a committed pass or
+      // award a pass that fell short.
+      if (!confirmed &&
+          isGameRecord &&
+          evidence.voters.union(uncertain).length >= majority) {
+        return null;
+      }
+      if (confirmed && evidence.frame.compareTo(frame) > 0) {
         frame = evidence.frame;
+      }
+    }
+    if (frame.state.phase == ClassicPhase.holding &&
+        frame.state.round == latest.state.round) {
+      // The bomb keeps ticking while a valid pass awaits acknowledgements.
+      // A newer clock from the same round can leave less time on the bomb.
+      for (final evidence in records.values) {
+        final clock = evidence.frame;
+        if (clock.state.revision == latest.state.revision &&
+            evidence.voters.length >= majority &&
+            clock.remaining < frame.remaining) {
+          frame = GameFrame(frame.state, clock.remaining, frame.checkpoint);
+        }
+      }
+      if (latest.state.phase == ClassicPhase.holding &&
+          latest.remaining < frame.remaining) {
+        frame = GameFrame(frame.state, latest.remaining, frame.checkpoint);
       }
     }
     return frame;

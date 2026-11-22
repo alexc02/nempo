@@ -148,7 +148,8 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
                     onPressed: session.leave,
                     child: const Text('Start a new lobby'),
                   ),
-                ] else if (session.handingOff) ...[
+                ] else if (session.handingOff &&
+                    game?.phase != ClassicPhase.winner) ...[
                   const Text('Waiting for the group to reconnect…'),
                 ] else if (session.reconnecting) ...[
                   const Text('Reconnecting to the Host…'),

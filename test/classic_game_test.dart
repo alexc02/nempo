@@ -139,6 +139,10 @@ void main() {
       expect(session.game!.holder, isNull);
       expect(session.game!.forfeited, ['Bea']);
       expect(session.countdown, 3);
+      await tester.pump(const Duration(milliseconds: 250));
+      final removal = nearby.latest('gameRecord');
+      await nearby.ack('Cy', removal);
+      await nearby.ack('Dee', removal);
       for (final guest in ['Cy', 'Dee']) {
         await nearby.event('payloadReceived', guest, {
           'type': 'gameStateAck',
@@ -539,7 +543,14 @@ class NearbyTest {
         final args = call.arguments;
         final body = jsonDecode(utf8.decode(args['data'] as Uint8List))
             as Map<String, dynamic>;
-        sent.add((args['endpointId'] as String, body));
+        final endpoint = args['endpointId'] as String;
+        sent.add((endpoint, body));
+        if (body['type'] == 'gameClock') {
+          await _deliver('payloadReceived', endpoint, {
+            'type': 'gameClockAck',
+            'checkpoint': body['checkpoint'] as int,
+          });
+        }
       }
       return null;
     });
@@ -561,6 +572,12 @@ class NearbyTest {
 
   Future<void> event(String name, String id,
       [Map<String, Object>? payload, String? advertisement]) async {
+    await _deliver(name, id, payload, advertisement);
+    await tester.pump();
+  }
+
+  Future<void> _deliver(String name, String id,
+      [Map<String, Object>? payload, String? advertisement]) async {
     await messenger.handlePlatformMessage(
       channel.name,
       codec.encodeMethodCall(MethodCall(name, {
@@ -572,7 +589,6 @@ class NearbyTest {
       })),
       null,
     );
-    await tester.pump();
   }
 
   Future<void> hostFour(

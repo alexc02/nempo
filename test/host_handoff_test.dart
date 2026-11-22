@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hot_potato/lobby_session.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'classic_game_test.dart' show ZeroRandom;
 
@@ -53,6 +54,106 @@ void main() {
       }
     });
   }
+
+  testWidgets(
+      'survivors elect a Host when they detect the loss at different times',
+      (tester) async {
+    final mesh = NearbyMesh(tester, players: ['Ari', 'Bea', 'Cy']);
+    try {
+      await mesh.start();
+      mesh.offline('Ari', silentFor: {'Cy'});
+      await tester.pump(const Duration(seconds: 1));
+      expect(mesh['Bea'].handingOff, isTrue);
+      expect(mesh['Cy'].gameHost, 'Ari');
+      await tester.pump(const Duration(seconds: 5));
+      expect(mesh['Bea'].gameHost, 'Bea');
+      expect(mesh['Cy'].gameHost, 'Bea');
+    } finally {
+      await mesh.close();
+    }
+  });
+
+  testWidgets('a new quorum recovers a pass from the previous write quorum',
+      (tester) async {
+    final mesh =
+        NearbyMesh(tester, players: ['Ari', 'Bea', 'Cy', 'Dee', 'Eli']);
+    try {
+      await mesh.start();
+      mesh['Ari'].pass('Bea');
+      await tester.pump();
+      mesh.drop = (from, to, message) {
+        return message['type'] == 'gameRecordAck' ||
+            (message['type'] == 'gameRecord' && (to == 'Dee' || to == 'Eli'));
+      };
+      mesh['Bea'].pass('Dee');
+      await tester.pump();
+      expect(mesh['Bea'].passing, isTrue);
+      mesh.offline('Ari');
+      mesh.offline('Cy');
+      mesh.drop = null;
+      await tester.pump(const Duration(seconds: 2));
+      expect(mesh['Bea'].gameHost, 'Bea');
+      expect(mesh['Dee'].game!.holder, 'Dee');
+      expect(mesh['Eli'].game!.holder, 'Dee');
+    } finally {
+      await mesh.close();
+    }
+  });
+
+  testWidgets(
+      'a relaunched former Host finds the successor through other peers',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final preferences = await SharedPreferences.getInstance();
+    final mesh = NearbyMesh(tester, hostPreferences: preferences);
+    try {
+      await mesh.start();
+      mesh['Ari'].pass('Cy');
+      await tester.pump();
+      mesh.offline('Ari');
+      await tester.pump(const Duration(seconds: 1));
+      expect(mesh['Bea'].gameHost, 'Bea');
+      mesh.restartFormerHost();
+      await mesh['Ari'].restoreGame();
+      await tester.pump(const Duration(seconds: 4));
+      expect(mesh['Ari'].gameHost, 'Bea');
+      expect(mesh['Ari'].localPlayer, 'Ari');
+      expect(mesh['Ari'].game!.holder, 'Cy');
+      expect(mesh['Bea'].game!.paused, isFalse);
+    } finally {
+      await mesh.close();
+    }
+  });
+
+  testWidgets(
+      'ambiguous votes keep the game frozen until another report arrives',
+      (tester) async {
+    final mesh =
+        NearbyMesh(tester, players: ['Ari', 'Bea', 'Cy', 'Dee', 'Eli']);
+    try {
+      await mesh.start();
+      mesh['Ari'].pass('Bea');
+      await tester.pump();
+      mesh.drop = (from, to, message) =>
+          message['type'] == 'gameRecordAck' ||
+          (message['type'] == 'gameRecord' && to != 'Bea');
+      mesh['Bea'].pass('Dee');
+      await tester.pump();
+      mesh.offline('Ari');
+      mesh.offline('Cy');
+      await tester.pump(const Duration(seconds: 2));
+      expect(mesh['Bea'].handingOff, isTrue);
+      expect(mesh['Bea'].game!.holder, 'Bea');
+      mesh.drop = null;
+      mesh.online('Cy');
+      await tester.pump(const Duration(seconds: 2));
+      expect(mesh['Bea'].gameHost, 'Bea');
+      expect(mesh['Dee'].game!.holder, 'Bea');
+      expect(mesh['Bea'].passing, isFalse);
+    } finally {
+      await mesh.close();
+    }
+  });
 
   testWidgets('an eliminated successor keeps a confirmed explosion',
       (tester) async {
@@ -112,7 +213,7 @@ void main() {
       mesh['Ari'].pass('Cy');
       await tester.pump();
       mesh.offline('Ari');
-      await tester.pump(const Duration(seconds: 11));
+      await tester.pump(const Duration(seconds: 12));
       expect(mesh['Cy'].gameHost, 'Bea');
       expect(mesh['Cy'].game!.forfeited, ['Ari']);
       expect(mesh['Cy'].game!.members, ['Bea', 'Cy', 'Dee']);
@@ -127,16 +228,13 @@ void main() {
 }
 
 class NearbyMesh {
-  NearbyMesh(this.tester) {
-    final clock = tester.binding.clock;
-    final start = clock.now();
-    for (final player in ['Ari', 'Bea', 'Cy', 'Dee']) {
+  NearbyMesh(this.tester,
+      {this.players = const ['Ari', 'Bea', 'Cy', 'Dee'],
+      this.hostPreferences}) {
+    started = tester.binding.clock.now();
+    for (final player in players) {
       final channel = MethodChannel('nearby_cross/$player');
-      sessions[player] = LobbySession(
-        nearbyChannel: channel,
-        gameRandom: ZeroRandom(),
-        gameTime: () => clock.now().difference(start),
-      );
+      sessions[player] = _session(player);
       messenger.setMockMethodCallHandler(channel, (call) async {
         final args = call.arguments as Map?;
         switch (call.method) {
@@ -184,6 +282,9 @@ class NearbyMesh {
 
   static const codec = StandardMethodCodec();
   final WidgetTester tester;
+  final List<String> players;
+  final SharedPreferences? hostPreferences;
+  late final DateTime started;
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final sessions = <String, LobbySession>{};
@@ -194,6 +295,24 @@ class NearbyMesh {
   bool Function(String, String, Map<String, dynamic>)? drop;
 
   LobbySession operator [](String player) => sessions[player]!;
+
+  LobbySession _session(String player) => LobbySession(
+        nearbyChannel: MethodChannel('nearby_cross/$player'),
+        gameRandom: ZeroRandom(),
+        gameTime: () => tester.binding.clock.now().difference(started),
+        preferences: player == 'Ari' ? hostPreferences : null,
+      );
+
+  void restartFormerHost() {
+    this['Ari'].dispose();
+    sessions['Ari'] = _session('Ari');
+    ads.remove('Ari');
+    listeners.remove('Ari');
+    // Make a non-Host the first advertisement the relaunched phone sees.
+    final successor = ads.remove('Bea')!;
+    ads['Bea'] = successor;
+    away.remove('Ari');
+  }
 
   String _link(String a, String b) => a.compareTo(b) < 0 ? '$a/$b' : '$b/$a';
 
@@ -221,11 +340,13 @@ class NearbyMesh {
     _event(listener, 'onEndpointFound', host, advertisement: ads[host]);
   }
 
-  void offline(String player) {
+  void offline(String player, {Set<String> silentFor = const {}}) {
     away.add(player);
     for (final peer in sessions.keys.where((name) => name != player)) {
       if (links.remove(_link(player, peer))) {
-        _event(peer, 'endpointDisconnected', player);
+        if (!silentFor.contains(peer)) {
+          _event(peer, 'endpointDisconnected', player);
+        }
         _event(player, 'endpointDisconnected', peer);
       }
       _event(peer, 'onEndpointLost', player);
@@ -244,7 +365,7 @@ class NearbyMesh {
 
   Future<void> start() async {
     await this['Ari'].host('Ari');
-    for (final guest in ['Bea', 'Cy', 'Dee']) {
+    for (final guest in players.skip(1)) {
       await this[guest].browse();
       await tester.pump();
       await this[guest].join('Ari', guest, this['Ari'].code!);

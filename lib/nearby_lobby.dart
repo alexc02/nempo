@@ -14,7 +14,8 @@ class NearbyLobby {
 
   NearbyLobby({
     MethodChannel channel = const MethodChannel('nearby_cross'),
-    required void Function(String id, String name, String lobbyId) found,
+    required void Function(String id, String name, String lobbyId, bool peer)
+        found,
     required void Function(String id) lost,
     required void Function(String id) connected,
     required void Function(String id) disconnected,
@@ -29,10 +30,9 @@ class NearbyLobby {
       final match = lobbyPrefix.firstMatch(advertisement);
       if (match != null) {
         final name = advertisement.substring(match.end);
-        found(id, advertisement.startsWith('HG:') ? '\u0000$name' : name,
-            match[1]!);
+        found(id, name, match[1]!, advertisement.startsWith('HG:'));
       } else {
-        found(id, advertisement, advertisement);
+        found(id, advertisement, advertisement, false);
       }
     });
     _listen(NearbyCrossMethods.onEndpointLost, (id, _) => lost(id));
@@ -50,6 +50,8 @@ class NearbyLobby {
         // Ignore non-lobby payloads.
       }
     });
+    _channel.setMethodCallHandler(
+        (call) async => _handlers[call.method]?.call(call));
   }
 
   void _listen(
@@ -64,8 +66,6 @@ class NearbyLobby {
           raw is Uint8List ? utf8.decode(raw, allowMalformed: true) : raw;
       if (id is String) callback(id, args);
     };
-    _channel.setMethodCallHandler(
-        (call) async => _handlers[call.method]?.call(call));
   }
 
   final _handlers = <String, Future<void> Function(MethodCall)>{};

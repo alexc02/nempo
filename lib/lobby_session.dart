@@ -27,19 +27,15 @@ class LobbySession extends ChangeNotifier {
     _gameTime = gameTime ?? (() => clock.elapsed);
     _nearby = NearbyLobby(
       channel: nearbyChannel,
-      found: (id, name, lobbyId) {
-        if (name.startsWith('\u0000')) {
-          _foundGamePeer(id, name.substring(1), lobbyId);
+      found: (id, name, lobbyId, peer) {
+        if (peer) {
+          _foundGamePeer(id, name, lobbyId);
           return;
         }
         if (screen != LobbyScreen.browsing) return;
         _discovered[id] = (name: name, lobbyId: lobbyId);
-        if (reconnecting &&
-            lobbyId == _guestIdentity?.lobbyId &&
-            !_connections.contains(_hostEndpoint)) {
-          if (_hostEndpoint != id) _reconnectAttemptAt = null;
-          _hostEndpoint = id;
-          _connectForReturn();
+        if (reconnecting && lobbyId == _guestIdentity?.lobbyId) {
+          _findReconnectHost();
         }
         notifyListeners();
       },
@@ -79,8 +75,7 @@ class LobbySession extends ChangeNotifier {
   final Random _gameRandom;
   late final Duration Function() _gameTime;
   ClassicGame? _game;
-  ClassicState? _confirmedGame;
-  ClassicState? _recordedGame;
+  ClassicState? get _confirmedGame => _confirmedFrame?.state;
   final _unconfirmedGame = <String>{};
   Timer? _gameRetry;
   Timer? _passBackTimer;
@@ -97,7 +92,9 @@ class LobbySession extends ChangeNotifier {
   String? _lobbyId;
   String? _leader;
   int _hostTerm = 0;
-  int? _lastElectionTerm;
+  int _electionTerm = 0;
+  int _promisedTerm = 0;
+  Duration? _electionRetryAt;
   final _peerTokens = <String, String>{};
   final _peerEndpoints = <String, String>{};
   final _peerAdvertisements = <String, String>{};
@@ -110,23 +107,26 @@ class LobbySession extends ChangeNotifier {
   Timer? _handoffTimeout;
   Duration? _handoffStarted;
   Duration _lastHostHeard = Duration.zero;
+  Duration _lastQuorumHeard = Duration.zero;
   Duration _lastCheckpointAt = Duration.zero;
   ClassicHandoff? _handoff;
   String? _grantedCandidate;
   List<String> _hostGrants = const [];
   List<String> _electionMembers = const [];
-  GameFrame? _restoringFrame;
+  Duration? _restoringClock;
   GameFrame? _confirmedFrame;
   GameFrame? _recordedFrame;
   GameFrame? _clockFrame;
   int _checkpoint = 0;
   final _clockVotes = <String>{};
+  final _recordWitnesses = <int, Set<String>>{};
   bool _gameAbandoned = false;
 
   final _reconnectPlayers = <String, String>{};
   Timer? _reconnecting;
   Timer? _reconnectRetry;
   Duration? _reconnectAttemptAt;
+  final _triedReconnectEndpoints = <String>{};
   bool _foreground = true;
   int _presenceSequence = 0;
   bool _presencePending = false;
@@ -401,7 +401,7 @@ class LobbySession extends ChangeNotifier {
       if (message['type'] == 'gameRejoined')
         _acceptReconnect(endpoint, message);
       if (message['type'] == 'gameReconnectRejected') {
-        _finishJoin('Could not return to the game.');
+        _tryNextReconnectEndpoint();
       }
     } else if (joining && message['type'] == 'rejected') {
       final reason = message['reason'];
@@ -507,14 +507,18 @@ class LobbySession extends ChangeNotifier {
   }
 
   void _findReconnectHost() {
-    if (!reconnecting || _hostEndpoint != null) return;
-    for (final entry in _discovered.entries) {
-      if (entry.value.lobbyId == _guestIdentity?.lobbyId) {
-        _hostEndpoint = entry.key;
-        _connectForReturn();
-        return;
-      }
+    if (!reconnecting || _hostEndpoint != null || !_foreground) return;
+    final candidates = _discovered.entries
+        .where((entry) => entry.value.lobbyId == _guestIdentity?.lobbyId);
+    if (candidates.isEmpty) return;
+    if (candidates
+        .every((entry) => _triedReconnectEndpoints.contains(entry.key))) {
+      _triedReconnectEndpoints.clear();
     }
+    _hostEndpoint = candidates
+        .firstWhere((entry) => !_triedReconnectEndpoints.contains(entry.key))
+        .key;
+    _connectForReturn();
   }
 
   void _connectForReturn() {
@@ -522,32 +526,40 @@ class LobbySession extends ChangeNotifier {
     if (!reconnecting || !_foreground) return;
     if (endpoint == null) {
       _findReconnectHost();
+      return;
+    }
+    final attempted = _reconnectAttemptAt;
+    if (attempted != null &&
+        _gameTime() - attempted >= const Duration(milliseconds: 1500)) {
+      _tryNextReconnectEndpoint();
     } else if (_connections.contains(endpoint)) {
       _sendReconnect();
-    } else if (_reconnectAttemptAt == null ||
-        _gameTime() - _reconnectAttemptAt! >= const Duration(seconds: 2)) {
-      if (_reconnectAttemptAt != null && !_discovered.containsKey(endpoint)) {
-        _retryReconnect();
-        return;
-      }
+    } else if (attempted == null) {
       _reconnectAttemptAt = _gameTime();
-      unawaited(_nearby
-          .connect(endpoint)
-          .then<void>((_) {}, onError: (Object _) => _retryReconnect()));
+      unawaited(_nearby.connect(endpoint).catchError((Object _) {
+        if (_hostEndpoint == endpoint) _retryReconnect();
+      }));
     }
   }
 
   void _retryReconnect() {
-    _reconnectAttemptAt = null;
     if (!reconnecting) return;
+    _tryNextReconnectEndpoint();
+  }
+
+  void _tryNextReconnectEndpoint() {
     final endpoint = _hostEndpoint;
-    if (endpoint != null && !_discovered.containsKey(endpoint)) {
-      _hostEndpoint = null;
+    if (endpoint != null) {
+      _triedReconnectEndpoints.add(endpoint);
+      if (_connections.remove(endpoint)) unawaited(_disconnect(endpoint));
     }
+    _hostEndpoint = null;
+    _reconnectAttemptAt = null;
+    // Defer the next connect to the retry timer, even on an immediate error.
   }
 
   void _sendReconnect() {
-    _reconnectAttemptAt = null;
+    _reconnectAttemptAt ??= _gameTime();
     unawaited(_sendGame(_hostEndpoint!, {
       'type': 'gameReconnect',
       'reconnectToken': _guestIdentity!.token,
@@ -562,6 +574,7 @@ class LobbySession extends ChangeNotifier {
     final lobby = _lobby!;
     if (game == null ||
         player == null ||
+        !game.members.contains(player) ||
         _confirmedGame!.forfeited.contains(player)) {
       unawaited(_sendGame(endpoint, {'type': 'gameReconnectRejected'}));
       return;
@@ -634,7 +647,7 @@ class LobbySession extends ChangeNotifier {
     _acceptGroup(roster['group'], snapshot);
     _clearReconnect();
     final micros = message['countdownMicros'];
-    _receiveGameFromHost(endpoint, state,
+    _receiveGameFromHost(endpoint, {...state, 'hostTerm': _hostTerm},
         countdownRemaining: micros is int && micros >= 0 && micros <= 3000000
             ? Duration(microseconds: micros)
             : null);
@@ -648,6 +661,7 @@ class LobbySession extends ChangeNotifier {
     _reconnectRetry?.cancel();
     _reconnectRetry = null;
     _reconnectAttemptAt = null;
+    _triedReconnectEndpoints.clear();
   }
 
   void _applyPresence(
@@ -746,7 +760,7 @@ class LobbySession extends ChangeNotifier {
         }
         if (request.revision < state.revision) {
           // A retry may cross the confirmation. Bring the sender up to date.
-          unawaited(_sendGame(endpoint, state.toJson('gameState')));
+          unawaited(_sendGame(endpoint, _confirmedFrame!.toJson('gameState')));
         } else if (!game.pass(player, request.recipient, request.revision)) {
           unawaited(_sendGame(endpoint, {
             'type': 'gamePassRejected',
@@ -777,31 +791,34 @@ class LobbySession extends ChangeNotifier {
       return;
     }
     if (type != 'gameRecord' && type != 'gameState') return;
-    _lastHostHeard = _gameTime();
     final state = ClassicState.fromJson(message, _remoteSnapshot!.players);
     if (state == null) return;
     final confirmedRevision = _confirmedGame?.revision ?? 0;
     if (type == 'gameRecord') {
       if (state.revision <= confirmedRevision ||
-          state.revision < (_recordedGame?.revision ?? 0)) {
+          state.revision < (_recordedFrame?.state.revision ?? 0)) {
         return;
       }
-      _recordedGame = state;
       _recordedFrame = GameFrame.fromJson(message, snapshot!.players);
+      if (_recordedFrame != null) {
+        _broadcast({
+          'type': 'recordWitness',
+          'revision': state.revision,
+        });
+      }
       unawaited(_sendGame(endpoint, {
         'type': 'gameRecordAck',
         'revision': state.revision,
       }));
     } else {
       if (state.revision > confirmedRevision) {
-        if (state.revision >= (_recordedGame?.revision ?? 0)) {
-          _recordedGame = null;
+        if (state.revision >= (_recordedFrame?.state.revision ?? 0)) {
           _recordedFrame = null;
         }
         _clockFrame = null;
-        _confirmedFrame = GameFrame.fromJson(message, snapshot!.players) ??
+        final frame = GameFrame.fromJson(message, snapshot!.players) ??
             GameFrame(state, const Duration(seconds: 3));
-        _showConfirmedGame(state, countdownRemaining: countdownRemaining);
+        _showConfirmedGame(frame, countdownRemaining: countdownRemaining);
       }
       if (state.paused ||
           state.phase != ClassicPhase.countdown ||
@@ -852,9 +869,11 @@ class LobbySession extends ChangeNotifier {
     }
   }
 
-  void _showConfirmedGame(ClassicState state, {Duration? countdownRemaining}) {
+  void _showConfirmedGame(GameFrame frame, {Duration? countdownRemaining}) {
     final previous = _confirmedGame;
-    _confirmedGame = state;
+    final state = frame.state;
+    _confirmedFrame = frame;
+    _recordWitnesses.removeWhere((revision, _) => revision <= state.revision);
     _countdownTimer?.cancel();
     _countdownTimer = null;
     final deadline = _countdownDeadline;
@@ -917,14 +936,14 @@ class LobbySession extends ChangeNotifier {
   }
 
   void _publishGame(ClassicState state) {
-    final remaining = _restoringFrame?.remaining ?? _phaseRemaining(state);
-    _confirmedFrame = GameFrame(state, remaining, _checkpoint);
+    final remaining = _restoringClock ?? _phaseRemaining(state);
+    final frame = GameFrame(state, remaining, _checkpoint);
     _clockFrame = null;
     _recordedFrame = null;
     _unconfirmedGame
       ..clear()
       ..addAll(_connectedGuests);
-    _showConfirmedGame(state, countdownRemaining: _restoringFrame?.remaining);
+    _showConfirmedGame(frame, countdownRemaining: _restoringClock);
     _sendGameState(state);
     _retryGame();
   }
@@ -981,8 +1000,6 @@ class LobbySession extends ChangeNotifier {
     _clearGroup();
     _game?.dispose();
     _game = null;
-    _confirmedGame = null;
-    _recordedGame = null;
     _unconfirmedGame.clear();
     _gameRetry?.cancel();
     _gameRetry = null;

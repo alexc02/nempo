@@ -188,7 +188,10 @@ class ClassicGame {
 
   void removeExpired(String player) {
     final state = _state!;
-    if (_pending != null || !members.contains(player) || player == _host) {
+    if (_pending != null ||
+        !state.eliminated.contains(player) ||
+        !members.contains(player) ||
+        player == _host) {
       return;
     }
     _propose(ClassicState(
@@ -206,6 +209,7 @@ class ClassicGame {
   }
 
   void _countDown(int round) {
+    if (_pending != null) return;
     _confirm(ClassicState(
       revision: (_state?.revision ?? 0) + 1,
       round: round,
@@ -217,7 +221,9 @@ class ClassicGame {
   }
 
   void finishCountdown() {
-    if (_state!.phase != ClassicPhase.countdown || _state!.paused) return;
+    if (_state!.phase != ClassicPhase.countdown ||
+        _state!.paused ||
+        _pending != null) return;
     final active = _active;
     final holder = active[_random.nextInt(active.length)];
     final duration = Duration(seconds: 15 + _random.nextInt(46));
@@ -318,9 +324,12 @@ class ClassicGame {
     _pending = null;
     if (recorded.members != _state!.members) {
       _confirm(recorded);
-      if (recorded.phase == ClassicPhase.holding &&
-          !recorded.paused &&
-          remaining == Duration.zero) _explode();
+      if (!recorded.paused && remaining == Duration.zero) {
+        if (recorded.phase == ClassicPhase.holding) _explode();
+        if (recorded.phase == ClassicPhase.elimination) {
+          _countDown(recorded.round + 1);
+        }
+      }
       return;
     }
     _receivedAt = _now();
