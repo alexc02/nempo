@@ -1,0 +1,91 @@
+import 'dart:math';
+
+class LobbySnapshot {
+  LobbySnapshot(this.revision, Iterable<String> players, this.started)
+      : players = List.unmodifiable(players);
+
+  final int revision;
+  final List<String> players;
+  final bool started;
+
+  Map<String, Object> toJson() => {
+        'type': 'roster',
+        'revision': revision,
+        'players': players,
+        'started': started,
+      };
+
+  static LobbySnapshot? fromJson(Map<String, dynamic> value) {
+    final revision = value['revision'];
+    final players = value['players'];
+    final started = value['started'];
+    if (revision is! int ||
+        revision < 0 ||
+        players is! List ||
+        players.isEmpty ||
+        players.length > Lobby.capacity ||
+        players.any((player) => player is! String) ||
+        started is! bool ||
+        (started && players.length < Lobby.minimumPlayers)) {
+      return null;
+    }
+    return LobbySnapshot(revision, players.cast<String>(), started);
+  }
+}
+
+class Lobby {
+  Lobby.create(String host, {String? code})
+      : host = host.trim(),
+        code = code ?? Random.secure().nextInt(1000000).toString().padLeft(6, '0') {
+    if (!validNickname(host)) throw ArgumentError.value(host, 'host');
+  }
+
+  static const capacity = 8;
+  static const minimumPlayers = 3;
+  static const maxNicknameLength = 24;
+
+  static bool validNickname(String nickname) =>
+      nickname.trim().isNotEmpty && nickname.trim().length <= maxNicknameLength;
+
+  final String host;
+  final String code;
+  final Map<String, String> _guests = {};
+  int _revision = 0;
+  bool _started = false;
+
+  LobbySnapshot get snapshot =>
+      LobbySnapshot(_revision, [host, ..._guests.values], _started);
+
+  Iterable<String> get guests => _guests.keys;
+  bool get canStart => !_started && _guests.length + 1 >= minimumPlayers;
+
+  String? join(String endpoint, String code, String nickname) {
+    if (code != this.code) return 'Incorrect lobby code.';
+    if (_guests.containsKey(endpoint)) return null;
+    if (_started) return 'The game has started.';
+    if (_guests.length + 1 >= capacity) return 'This lobby is full.';
+    if (!validNickname(nickname)) return 'Enter a nickname of 1–24 characters.';
+    final name = nickname.trim();
+    final normalized = name.toLowerCase();
+    if (host.toLowerCase() == normalized ||
+        _guests.values.any((guest) => guest.toLowerCase() == normalized)) {
+      return 'That nickname is taken.';
+    }
+    _guests[endpoint] = name;
+    _revision++;
+    return null;
+  }
+
+  bool leave(String endpoint) {
+    if (_started || _guests.remove(endpoint) == null) return false;
+    _revision++;
+    return true;
+  }
+
+  bool start() {
+    if (!canStart) return false;
+    _started = true;
+    _revision++;
+    return true;
+  }
+}

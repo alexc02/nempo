@@ -1,0 +1,6 @@
+.dart_tool/
+.flutter-plugins*
+build/
+android/
+ios/
+pubspec_overrides.yaml

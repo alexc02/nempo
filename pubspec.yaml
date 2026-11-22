@@ -1,0 +1,17 @@
+name: hot_potato
+description: An offline party game for nearby phones.
+publish_to: none
+version: 0.1.0+1
+environment:
+  sdk: ^3.5.0
+dependencies:
+  flutter:
+    sdk: flutter
+  device_info_plus: ^10.1.2
+  nearby_cross: 1.0.2
+  permission_handler: ^11.3.1
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true
