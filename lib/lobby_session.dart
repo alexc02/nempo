@@ -34,6 +34,8 @@ class LobbySession extends ChangeNotifier {
   final _discovered = <String, String>{};
   final _connections = <String>{};
   final _admissionTimers = <String, Timer>{};
+  final _unconfirmedRoster = <String>{};
+  Timer? _rosterRetry;
   Lobby? _lobby;
   LobbySnapshot? _remoteSnapshot;
   String? _hostEndpoint;
@@ -96,24 +98,32 @@ class LobbySession extends ChangeNotifier {
     }
     _hostEndpoint = endpoint;
     _joinRequest = {'type': 'join', 'nickname': nickname.trim(), 'code': code};
-    _joining = Timer(_joinTimeout, () => _finishJoin('The Host did not respond.'));
+    final attempt = Timer(
+      _joinTimeout,
+      () => _finishJoin('The Host did not respond.'),
+    );
+    _joining = attempt;
     error = null;
     notifyListeners();
     try {
       await _nearby.connect(endpoint);
     } catch (_) {
-      if (_hostEndpoint == endpoint && joining) {
+      if (_joining == attempt) {
         _finishJoin('Could not connect to the Host.');
       }
     }
   }
 
-  void _finishJoin(String message, {bool disconnect = true}) {
-    final endpoint = _hostEndpoint;
-    _hostEndpoint = null;
+  void _clearJoinAttempt() {
     _joinRequest = null;
     _joining?.cancel();
     _joining = null;
+  }
+
+  void _finishJoin(String message, {bool disconnect = true}) {
+    final endpoint = _hostEndpoint;
+    _hostEndpoint = null;
+    _clearJoinAttempt();
     _remoteSnapshot = null;
     error = message;
     if (disconnect && endpoint != null) unawaited(_disconnect(endpoint));
@@ -132,17 +142,21 @@ class LobbySession extends ChangeNotifier {
     final request = _joinRequest;
     if (_hostEndpoint == endpoint && request != null) {
       _joinRequest = null;
-      unawaited(_sendJoin(endpoint, request));
+      unawaited(_sendJoin(endpoint, request, _joining!));
     } else if (_hostEndpoint != endpoint) {
       unawaited(_disconnect(endpoint));
     }
   }
 
-  Future<void> _sendJoin(String endpoint, Map<String, Object> request) async {
+  Future<void> _sendJoin(
+    String endpoint,
+    Map<String, Object> request,
+    Timer attempt,
+  ) async {
     try {
       await _nearby.send(endpoint, request);
     } catch (_) {
-      if (_hostEndpoint == endpoint && joining) {
+      if (_joining == attempt) {
         _finishJoin('Could not send the join request.');
       }
     }
@@ -150,6 +164,8 @@ class LobbySession extends ChangeNotifier {
 
   void _disconnected(String endpoint) {
     _connections.remove(endpoint);
+    _unconfirmedRoster.remove(endpoint);
+    _stopRosterRetryIfConfirmed();
     _admissionTimers.remove(endpoint)?.cancel();
     if (_lobby?.leave(endpoint) ?? false) _publishRoster();
     if (_hostEndpoint == endpoint) {
@@ -160,6 +176,13 @@ class LobbySession extends ChangeNotifier {
   void _received(String endpoint, Map<String, dynamic> message) {
     final lobby = _lobby;
     if (lobby != null && _connections.contains(endpoint)) {
+      if (message['type'] == 'rosterAck') {
+        if (message['revision'] == lobby.snapshot.revision) {
+          _unconfirmedRoster.remove(endpoint);
+          _stopRosterRetryIfConfirmed();
+        }
+        return;
+      }
       final code = message['code'];
       final nickname = message['nickname'];
       if (message['type'] != 'join' || code is! String || nickname is! String) {
@@ -181,14 +204,16 @@ class LobbySession extends ChangeNotifier {
       _finishJoin(reason is String ? reason : 'The Host declined the request.');
     } else if (message['type'] == 'roster') {
       final incoming = LobbySnapshot.fromJson(message);
-      if (incoming == null || incoming.revision <= (_remoteSnapshot?.revision ?? -1)) {
-        return;
+      if (incoming == null) return;
+      if (incoming.revision > (_remoteSnapshot?.revision ?? -1)) {
+        _remoteSnapshot = incoming;
+        _clearJoinAttempt();
+        notifyListeners();
       }
-      _remoteSnapshot = incoming;
-      _joining?.cancel();
-      _joining = null;
-      _joinRequest = null;
-      notifyListeners();
+      unawaited(_sendRoster(endpoint, {
+        'type': 'rosterAck',
+        'revision': incoming.revision,
+      }));
     }
   }
 
@@ -197,12 +222,32 @@ class LobbySession extends ChangeNotifier {
   }
 
   void _publishRoster() {
-    final lobby = _lobby!;
-    final message = lobby.snapshot.toJson();
-    for (final endpoint in lobby.guests.where(_connections.contains)) {
+    _unconfirmedRoster
+      ..clear()
+      ..addAll(_lobby!.guests.where(_connections.contains));
+    _sendPendingRoster();
+    if (_unconfirmedRoster.isNotEmpty) {
+      _rosterRetry ??= Timer.periodic(
+        const Duration(seconds: 2),
+        (_) => _sendPendingRoster(),
+      );
+    }
+    _stopRosterRetryIfConfirmed();
+    notifyListeners();
+  }
+
+  void _sendPendingRoster() {
+    final message = _lobby!.snapshot.toJson();
+    for (final endpoint in _unconfirmedRoster.toList()) {
       unawaited(_sendRoster(endpoint, message));
     }
-    notifyListeners();
+  }
+
+  void _stopRosterRetryIfConfirmed() {
+    if (_unconfirmedRoster.isEmpty) {
+      _rosterRetry?.cancel();
+      _rosterRetry = null;
+    }
   }
 
   Future<void> _sendRoster(String endpoint, Map<String, Object> message) async {
@@ -230,10 +275,10 @@ class LobbySession extends ChangeNotifier {
     _lobby = null;
     _remoteSnapshot = null;
     _hostEndpoint = null;
-    _joinRequest = null;
-    _joining?.cancel();
-    _joining = null;
+    _clearJoinAttempt();
     _connections.clear();
+    _unconfirmedRoster.clear();
+    _stopRosterRetryIfConfirmed();
     for (final timer in _admissionTimers.values) {
       timer.cancel();
     }

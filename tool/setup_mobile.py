@@ -27,16 +27,15 @@ def prepare_plugin():
     if override_path.exists():
         if override_path.read_text() != OVERRIDE:
             raise SystemExit("Existing pubspec_overrides.yaml requires manual review.")
-        if plugin.is_dir():
-            return
-        override_path.unlink()
+        if not plugin.is_dir():
+            override_path.unlink()
 
-    flutter("pub", "get")
-    packages = json.loads(config_path.read_text())["packages"]
-    entry = next(entry for entry in packages if entry["name"] == "nearby_cross")
-    source = urlparse(entry["rootUri"])
-    source_path = config_path.parent / unquote(source.path)
-    if not plugin.exists():
+    if not plugin.is_dir():
+        flutter("pub", "get")
+        packages = json.loads(config_path.read_text())["packages"]
+        entry = next(entry for entry in packages if entry["name"] == "nearby_cross")
+        source = urlparse(entry["rootUri"])
+        source_path = config_path.parent / unquote(source.path)
         shutil.copytree(source_path, plugin)
 
     gradle = plugin / "android/build.gradle"
@@ -45,10 +44,10 @@ def prepare_plugin():
         gradle.write_text(build.replace(
             "android {", "android {\n    namespace 'com.example.nearby_cross'", 1
         ))
-        manifest = plugin / "android/src/main/AndroidManifest.xml"
-        manifest.write_text(re.sub(
-            r'\s+package="com\.example\.nearby_cross"', "", manifest.read_text(), count=1
-        ))
+    manifest = plugin / "android/src/main/AndroidManifest.xml"
+    manifest.write_text(re.sub(
+        r'\s+package="com\.example\.nearby_cross"', "", manifest.read_text(), count=1
+    ))
 
     swift = plugin / "ios/Classes/NearbyCrossPlugin.swift"
     code = swift.read_text()
@@ -100,8 +99,11 @@ def configure_android():
 def configure_ios():
     path = ROOT / "ios/Runner/Info.plist"
     info = plistlib.loads(path.read_bytes())
-    service_id = b"com.hotpotato.game"
-    service_hash = hashlib.sha256(service_id).hexdigest()[:12].upper()
+    dart = (ROOT / "lib/nearby_lobby.dart").read_text()
+    service_id = re.search(r"static const serviceId = '([^']+)';", dart)
+    if service_id is None:
+        raise SystemExit("Could not find the Nearby service ID in lib/nearby_lobby.dart.")
+    service_hash = hashlib.sha256(service_id[1].encode()).hexdigest()[:12].upper()
     info.update(
         NSBluetoothAlwaysUsageDescription="Find and join nearby Hot Potato lobbies.",
         NSLocalNetworkUsageDescription="Connect to nearby Hot Potato players.",
