@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,7 +16,10 @@ void main() {
       if (call.method == 'sendData') {
         final id = call.arguments['endpointId'] as String;
         final bytes = call.arguments['data'] as Uint8List;
-        messages[id] = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+        final message = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+        if (message['type'] == 'roster' || message['type'] == 'rejected') {
+          messages[id] = message;
+        }
       }
       return null;
     });

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'classic_game.dart';
 import 'lobby.dart';
 import 'lobby_session.dart';
 
@@ -61,9 +62,8 @@ class _LobbyPageState extends State<LobbyPage> {
                   inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                   maxLength: 6,
                   onChanged: (value) => code = value,
-                  validator: (value) => value?.length == 6
-                      ? null
-                      : 'Enter the six-digit code.',
+                  validator: (value) =>
+                      value?.length == 6 ? null : 'Enter the six-digit code.',
                 ),
               ],
             ),
@@ -96,6 +96,7 @@ class _LobbyPageState extends State<LobbyPage> {
       listenable: session,
       builder: (context, _) {
         final snapshot = session.snapshot;
+        final game = session.game;
         final error = session.error;
         final code = session.code;
         return Scaffold(
@@ -105,7 +106,9 @@ class _LobbyPageState extends State<LobbyPage> {
               padding: const EdgeInsets.all(24),
               children: [
                 if (error != null)
-                  Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                  Text(error,
+                      style: TextStyle(
+                          color: Theme.of(context).colorScheme.error)),
                 if (session.busy)
                   const LinearProgressIndicator()
                 else if (session.screen == LobbyScreen.home) ...[
@@ -122,6 +125,8 @@ class _LobbyPageState extends State<LobbyPage> {
                     onPressed: session.browse,
                     child: const Text('Find nearby lobbies'),
                   ),
+                ] else if (game != null) ...[
+                  _ClassicRound(session: session, game: game),
                 ] else if (snapshot != null) ...[
                   if (code != null)
                     SelectableText(
@@ -129,7 +134,8 @@ class _LobbyPageState extends State<LobbyPage> {
                       style: Theme.of(context).textTheme.headlineSmall,
                     ),
                   const SizedBox(height: 16),
-                  Text('Players · ${snapshot.players.length}/${Lobby.capacity}'),
+                  Text(
+                      'Players · ${snapshot.players.length}/${Lobby.capacity}'),
                   for (final (index, name) in snapshot.players.indexed)
                     ListTile(
                       contentPadding: EdgeInsets.zero,
@@ -137,7 +143,7 @@ class _LobbyPageState extends State<LobbyPage> {
                       trailing: index == 0 ? const Text('Host') : null,
                     ),
                   if (snapshot.started)
-                    const Text('Game started.')
+                    const Text('Waiting for the Host to start the round…')
                   else if (code != null) ...[
                     if (!session.canStart)
                       const Text('Three players are needed to start.'),
@@ -154,21 +160,69 @@ class _LobbyPageState extends State<LobbyPage> {
                           : 'Nearby lobbies'),
                   for (final lobby in session.discovered.entries)
                     ListTile(
-                      title: Text(lobby.value.isEmpty ? 'Hot Potato' : lobby.value),
+                      title: Text(
+                          lobby.value.isEmpty ? 'Hot Potato' : lobby.value),
                       trailing: const Icon(Icons.chevron_right),
-                      onTap: session.joining ? null : () => _join(lobby.key, lobby.value),
+                      onTap: session.joining
+                          ? null
+                          : () => _join(lobby.key, lobby.value),
                     ),
                 ],
                 if (!session.busy && session.screen != LobbyScreen.home)
                   TextButton(
                     onPressed: session.leave,
-                    child: Text(snapshot == null ? 'Back' : 'Leave lobby'),
+                    child: Text(game != null
+                        ? 'Leave game'
+                        : snapshot == null
+                            ? 'Back'
+                            : 'Leave lobby'),
                   ),
               ],
             ),
           ),
         );
       },
+    );
+  }
+}
+
+class _ClassicRound extends StatelessWidget {
+  const _ClassicRound({required this.session, required this.game});
+
+  final LobbySession session;
+  final ClassicState game;
+
+  @override
+  Widget build(BuildContext context) {
+    final localHolds = game.holder == session.localPlayer;
+    final headline = switch (game.phase) {
+      ClassicPhase.countdown => '${game.countdown}',
+      ClassicPhase.holding =>
+        localHolds ? 'You have the bomb!' : '${game.holder} has the bomb!',
+      ClassicPhase.elimination => 'Round ${game.round} over',
+      ClassicPhase.winner => '${game.winner} wins!',
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (game.phase != ClassicPhase.elimination &&
+            game.phase != ClassicPhase.winner)
+          Text('Round ${game.round}'),
+        Text(headline, style: Theme.of(context).textTheme.headlineMedium),
+        for (final name in game.eliminated.reversed)
+          Text('$name was eliminated.'),
+        if (localHolds && game.phase == ClassicPhase.holding) ...[
+          const SizedBox(height: 16),
+          Text(session.passing ? 'Passing…' : 'Pass to'),
+          for (final name in session.activePlayers)
+            if (name != session.localPlayer)
+              FilledButton(
+                onPressed:
+                    session.canPassTo(name) ? () => session.pass(name) : null,
+                child: Text(name),
+              ),
+        ],
+      ],
     );
   }
 }

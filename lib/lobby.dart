@@ -57,6 +57,7 @@ class Lobby {
       LobbySnapshot(_revision, [host, ..._guests.values], _started);
 
   Iterable<String> get guests => _guests.keys;
+  String? guestName(String endpoint) => _guests[endpoint];
   bool get canStart => !_started && _guests.length + 1 >= minimumPlayers;
 
   String? join(String endpoint, String code, String nickname) {
