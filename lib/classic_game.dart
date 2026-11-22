@@ -9,7 +9,6 @@ class ClassicState {
     required this.round,
     required this.phase,
     required Iterable<String> eliminated,
-    this.countdown,
     this.holder,
     this.previousSender,
     this.winner,
@@ -19,10 +18,12 @@ class ClassicState {
   final int round;
   final ClassicPhase phase;
   final List<String> eliminated;
-  final int? countdown;
   final String? holder;
   final String? previousSender;
   final String? winner;
+
+  String? delayedRecipient(int activeCount) =>
+      activeCount >= 4 ? previousSender : null;
 
   Map<String, Object> toJson(String type) => {
         'type': type,
@@ -30,7 +31,6 @@ class ClassicState {
         'round': round,
         'phase': phase.name,
         'eliminated': eliminated,
-        if (countdown != null) 'countdown': countdown!,
         if (holder != null) 'holder': holder!,
         if (previousSender != null) 'previousSender': previousSender!,
         if (winner != null) 'winner': winner!,
@@ -44,7 +44,6 @@ class ClassicState {
     final round = message['round'];
     final phase = ClassicPhase.values.asNameMap()[message['phase']];
     final eliminated = message['eliminated'];
-    final countdown = message['countdown'];
     final holder = message['holder'];
     final previousSender = message['previousSender'];
     final winner = message['winner'];
@@ -63,10 +62,7 @@ class ClassicState {
     }
     final active = roster.where((name) => !eliminated.contains(name));
     final valid = switch (phase) {
-      ClassicPhase.countdown => countdown is int &&
-          countdown >= 1 &&
-          countdown <= 3 &&
-          active.length >= 2,
+      ClassicPhase.countdown => active.length >= 2,
       ClassicPhase.holding =>
         active.contains(holder) && holder != previousSender,
       ClassicPhase.elimination => eliminated.isNotEmpty && active.length >= 2,
@@ -78,7 +74,6 @@ class ClassicState {
       round: round,
       phase: phase,
       eliminated: eliminated.cast<String>(),
-      countdown: phase == ClassicPhase.countdown ? countdown as int : null,
       holder: phase == ClassicPhase.holding ? holder as String : null,
       previousSender: previousSender as String?,
       winner: phase == ClassicPhase.winner ? winner as String : null,
@@ -117,26 +112,19 @@ class ClassicGame {
   List<String> get _active =>
       _roster.where((name) => !_state!.eliminated.contains(name)).toList();
 
-  void start() => _countDown(1, 3);
+  void start() => _countDown(1);
 
-  void _countDown(int round, int seconds) {
+  void _countDown(int round) {
     _confirm(ClassicState(
       revision: (_state?.revision ?? 0) + 1,
       round: round,
       phase: ClassicPhase.countdown,
       eliminated: _state?.eliminated ?? [],
-      countdown: seconds,
     ));
-    _phaseTimer = Timer(const Duration(seconds: 1), () {
-      if (seconds > 1) {
-        _countDown(round, seconds - 1);
-      } else {
-        _startBomb();
-      }
-    });
   }
 
-  void _startBomb() {
+  void finishCountdown() {
+    if (_state!.phase != ClassicPhase.countdown) return;
     final active = _active;
     final holder = active[_random.nextInt(active.length)];
     final duration = Duration(seconds: 15 + _random.nextInt(46));
@@ -169,8 +157,7 @@ class ClassicGame {
     }
     final now = _now();
     if (now >= _deadline ||
-        (_active.length >= 4 &&
-            state.previousSender == recipient &&
+        (state.delayedRecipient(_active.length) == recipient &&
             now < _receivedAt + passBackDelay)) {
       return false;
     }
@@ -228,7 +215,7 @@ class ClassicGame {
       if (recorded.phase == ClassicPhase.elimination) {
         _phaseTimer = Timer(
           const Duration(seconds: 2),
-          () => _countDown(recorded.round + 1, 3),
+          () => _countDown(recorded.round + 1),
         );
       }
     }

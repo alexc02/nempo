@@ -23,6 +23,8 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       expect(find.text('1'), findsOneWidget);
       await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Waiting for players…'), findsOneWidget);
+      await nearby.finishCountdown();
       expect(find.text('You have the bomb!'), findsOneWidget);
       expect(nearby.latest('gameState')['holder'], 'Ari');
       expect(
@@ -46,7 +48,7 @@ void main() {
 
       await nearby.ack('Bea', pass);
       await nearby.ack('Bea', pass);
-      await tester.pump(const Duration(milliseconds: 1));
+      await tester.pump(const Duration(milliseconds: 2));
       expect(find.text('Passing…'), findsOneWidget);
       expect(nearby.latest('gameRecord')['revision'], pass['revision']);
 
@@ -70,6 +72,7 @@ void main() {
     try {
       await nearby.hostFour();
       session.start();
+      await nearby.finishCountdown();
       await tester.pump(const Duration(seconds: 3));
       session.pass('Bea');
       await nearby.confirmLatest();
@@ -78,10 +81,18 @@ void main() {
       // Other recipients are immediately available to the guest holder.
       await nearby.guestPass('Bea', 'Ari');
       expect(nearby.latest('gamePassRejected', to: 'Bea')['requestId'], 1);
+      final beaRevision = session.game!.revision;
       await nearby.guestPass('Bea', 'Cy', requestId: 2);
       expect(nearby.latest('gameRecord')['holder'], 'Cy');
       await nearby.confirmLatest();
       expect(session.game!.holder, 'Cy');
+      nearby.sent.clear();
+      await nearby.guestPass('Bea', 'Cy', requestId: 2, revision: beaRevision);
+      expect(nearby.latest('gameState', to: 'Bea')['holder'], 'Cy');
+      expect(
+        nearby.sent.where((entry) => entry.$2['type'] == 'gamePassRejected'),
+        isEmpty,
+      );
 
       await tester.pump(const Duration(milliseconds: 999));
       await nearby.guestPass('Cy', 'Bea');
@@ -95,8 +106,8 @@ void main() {
     }
   });
 
-  testWidgets('four players play three rounds and every guest sees the winner',
-      (
+  testWidgets(
+      'four players play three rounds and every phone receives the winner', (
     tester,
   ) async {
     final nearby = NearbyTest(tester);
@@ -114,12 +125,15 @@ void main() {
           'The game has started.');
       expect(session.snapshot!.players, ['Ari', 'Bea', 'Cy', 'Dee']);
 
+      await nearby.finishCountdown();
       await tester.pump(const Duration(seconds: 18));
       await nearby.confirmLatest();
       expect(session.game!.eliminated, ['Ari']);
       expect(session.game!.round, 1);
 
-      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 2));
+      await nearby.finishCountdown();
+      await tester.pump(const Duration(seconds: 3));
       expect(session.game!.round, 2);
       await nearby.guestPass('Bea', 'Cy');
       await nearby.confirmLatest();
@@ -130,7 +144,9 @@ void main() {
       await nearby.confirmLatest();
       expect(session.game!.eliminated, ['Ari', 'Bea']);
 
-      await tester.pump(const Duration(seconds: 20));
+      await tester.pump(const Duration(seconds: 2));
+      await nearby.finishCountdown();
+      await tester.pump(const Duration(seconds: 18));
       expect(session.game!.round, 3);
       expect(session.game!.winner, isNull);
       await nearby.confirmLatest();
@@ -148,7 +164,7 @@ void main() {
     }
   });
 
-  testWidgets('the guest records a pass before showing the new holder', (
+  testWidgets('a player’s phone records a pass before showing the new holder', (
     tester,
   ) async {
     final nearby = NearbyTest(tester);
@@ -166,9 +182,30 @@ void main() {
       });
       await tester.pumpWidget(MaterialApp(home: LobbyPage(session: session)));
 
+      const countdown = <String, Object>{
+        'type': 'gameState',
+        'revision': 1,
+        'round': 1,
+        'phase': 'countdown',
+        'eliminated': <String>[],
+      };
+      await nearby.event('payloadReceived', 'Ari', countdown);
+      expect(find.text('3'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 1));
+      await nearby.event('payloadReceived', 'Ari', countdown);
+      expect(find.text('2'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('1'), findsOneWidget);
+      expect(
+        nearby.sent.where((entry) => entry.$2['type'] == 'gameStateAck'),
+        isEmpty,
+      );
+      await tester.pump(const Duration(seconds: 1));
+      expect(nearby.latest('gameStateAck', to: 'Ari')['revision'], 1);
+
       const holding = <String, Object>{
         'type': 'gameState',
-        'revision': 4,
+        'revision': 2,
         'round': 1,
         'phase': 'holding',
         'eliminated': <String>[],
@@ -182,12 +219,12 @@ void main() {
       final transfer = {
         ...holding,
         'type': 'gameRecord',
-        'revision': 5,
+        'revision': 3,
         'holder': 'Cy',
         'previousSender': 'Bea',
       };
       await nearby.event('payloadReceived', 'Ari', transfer);
-      expect(nearby.latest('gameRecordAck', to: 'Ari')['revision'], 5);
+      expect(nearby.latest('gameRecordAck', to: 'Ari')['revision'], 3);
       expect(find.text('You have the bomb!'), findsOneWidget);
       expect(find.text('Passing…'), findsOneWidget);
 
@@ -278,10 +315,25 @@ class NearbyTest {
     await ack('Cy', record);
   }
 
-  Future<void> guestPass(String from, String to, {int requestId = 1}) =>
+  Future<void> finishCountdown() async {
+    final revision = session.game!.revision;
+    for (final player in ['Bea', 'Cy', 'Dee']) {
+      await event('payloadReceived', player, {
+        'type': 'gameStateAck',
+        'revision': revision,
+      });
+    }
+  }
+
+  Future<void> guestPass(
+    String from,
+    String to, {
+    int requestId = 1,
+    int? revision,
+  }) =>
       event('payloadReceived', from, {
         'type': 'gamePass',
-        'revision': session.game!.revision,
+        'revision': revision ?? session.game!.revision,
         'recipient': to,
         'requestId': requestId,
       });

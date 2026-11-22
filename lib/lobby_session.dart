@@ -56,7 +56,9 @@ class LobbySession extends ChangeNotifier {
   final _unconfirmedGame = <String>{};
   Timer? _gameRetry;
   Timer? _passBackTimer;
-  Map<String, Object>? _passRequest;
+  Timer? _countdownTimer;
+  int _countdown = 0;
+  _PassRequest? _passRequest;
   int _requestId = 0;
   String? _localPlayer;
 
@@ -70,6 +72,7 @@ class LobbySession extends ChangeNotifier {
   bool get joining => _joining != null;
   ClassicState? get game => _confirmedGame;
   String? get localPlayer => _localPlayer;
+  int get countdown => _countdown;
   bool get passing => _passRequest != null;
   List<String> get activePlayers => [
         for (final name in snapshot?.players ?? <String>[])
@@ -85,8 +88,7 @@ class LobbySession extends ChangeNotifier {
         !passing &&
         recipient != _localPlayer &&
         active.contains(recipient) &&
-        !(active.length >= 4 &&
-            state.previousSender == recipient &&
+        !(state.delayedRecipient(active.length) == recipient &&
             _passBackTimer != null);
   }
 
@@ -213,6 +215,7 @@ class LobbySession extends ChangeNotifier {
     _connections.remove(endpoint);
     _unconfirmedRoster.remove(endpoint);
     _unconfirmedGame.remove(endpoint);
+    _startBombWhenReady();
     _stopRosterRetryIfConfirmed();
     _admissionTimers.remove(endpoint)?.cancel();
     if (_lobby?.leave(endpoint) ?? false) _publishRoster();
@@ -289,15 +292,11 @@ class LobbySession extends ChangeNotifier {
   void pass(String recipient) {
     if (!canPassTo(recipient)) return;
     final revision = _confirmedGame!.revision;
-    _passRequest = {
-      'type': 'gamePass',
-      'recipient': recipient,
-      'revision': revision,
-      'requestId': ++_requestId,
-    };
+    final request = _PassRequest(++_requestId, revision, recipient);
+    _passRequest = request;
     final host = _hostEndpoint;
     if (host != null) {
-      unawaited(_sendGame(host, _passRequest!));
+      unawaited(_sendGame(host, request.toJson()));
       _retryGame();
     } else if (!_game!.pass(_localPlayer!, recipient, revision)) {
       _passRequest = null;
@@ -317,19 +316,24 @@ class LobbySession extends ChangeNotifier {
       case 'gameStateAck':
         if (revision == _confirmedGame?.revision) {
           _unconfirmedGame.remove(endpoint);
+          _startBombWhenReady();
         }
       case 'gamePass':
-        final recipient = message['recipient'];
-        final requestId = message['requestId'];
-        if (game != null &&
-            player != null &&
-            revision is int &&
-            recipient is String &&
-            requestId is int &&
-            !game.pass(player, recipient, revision)) {
+        final request = _PassRequest.fromJson(message);
+        final state = _confirmedGame;
+        if (game == null ||
+            player == null ||
+            request == null ||
+            state == null) {
+          return true;
+        }
+        if (request.revision < state.revision) {
+          // A retry may cross the confirmation. Bring the sender up to date.
+          unawaited(_sendGame(endpoint, state.toJson('gameState')));
+        } else if (!game.pass(player, request.recipient, request.revision)) {
           unawaited(_sendGame(endpoint, {
             'type': 'gamePassRejected',
-            'requestId': requestId,
+            'requestId': request.id,
           }));
         }
       default:
@@ -341,8 +345,7 @@ class LobbySession extends ChangeNotifier {
   void _receiveGameFromHost(String endpoint, Map<String, dynamic> message) {
     final type = message['type'];
     if (type == 'gamePassRejected') {
-      if (_passRequest != null &&
-          _passRequest!['requestId'] == message['requestId']) {
+      if (_passRequest != null && _passRequest!.id == message['requestId']) {
         _passRequest = null;
         notifyListeners();
       }
@@ -369,21 +372,58 @@ class LobbySession extends ChangeNotifier {
         }
         _showConfirmedGame(state);
       }
-      unawaited(_sendGame(endpoint, {
-        'type': 'gameStateAck',
-        'revision': state.revision,
-      }));
+      if (state.phase != ClassicPhase.countdown ||
+          state.revision < confirmedRevision ||
+          _countdown == 0) {
+        _ackGameState(endpoint, state);
+      }
+    }
+  }
+
+  void _ackGameState(String host, ClassicState state) {
+    unawaited(_sendGame(host, {
+      'type': 'gameStateAck',
+      'revision': state.revision,
+    }));
+  }
+
+  void _startCountdown(ClassicState state) {
+    _countdown = 3;
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      _countdown--;
+      if (_countdown == 0) {
+        timer.cancel();
+        _countdownTimer = null;
+        final host = _hostEndpoint;
+        if (host != null) {
+          _ackGameState(host, state);
+        } else {
+          _startBombWhenReady();
+        }
+      }
+      notifyListeners();
+    });
+  }
+
+  void _startBombWhenReady() {
+    if (_confirmedGame?.phase == ClassicPhase.countdown &&
+        _countdown == 0 &&
+        _unconfirmedGame.isEmpty) {
+      _game?.finishCountdown();
     }
   }
 
   void _showConfirmedGame(ClassicState state) {
     _confirmedGame = state;
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    _countdown = 0;
+    if (state.phase == ClassicPhase.countdown) _startCountdown(state);
     _passRequest = null;
     _passBackTimer?.cancel();
     _passBackTimer = null;
     if (state.holder == _localPlayer &&
-        state.previousSender != null &&
-        activePlayers.length >= 4) {
+        state.delayedRecipient(activePlayers.length) != null) {
       _passBackTimer = Timer(ClassicGame.passBackDelay, () {
         _passBackTimer = null;
         notifyListeners();
@@ -427,7 +467,8 @@ class LobbySession extends ChangeNotifier {
       }
       if (_unconfirmedGame.isNotEmpty) _sendGameState(_confirmedGame!);
       if (record != null) _sendGameRecord(record);
-      if (request != null && host != null) unawaited(_sendGame(host, request));
+      if (request != null && host != null)
+        unawaited(_sendGame(host, request.toJson()));
     });
   }
 
@@ -449,6 +490,9 @@ class LobbySession extends ChangeNotifier {
     _gameRetry = null;
     _passBackTimer?.cancel();
     _passBackTimer = null;
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    _countdown = 0;
     _passRequest = null;
   }
 
@@ -546,5 +590,28 @@ class LobbySession extends ChangeNotifier {
       busy = false;
       notifyListeners();
     }
+  }
+}
+
+class _PassRequest {
+  const _PassRequest(this.id, this.revision, this.recipient);
+
+  final int id;
+  final int revision;
+  final String recipient;
+
+  Map<String, Object> toJson() => {
+        'type': 'gamePass',
+        'requestId': id,
+        'revision': revision,
+        'recipient': recipient,
+      };
+
+  static _PassRequest? fromJson(Map<String, dynamic> message) {
+    final id = message['requestId'];
+    final revision = message['revision'];
+    final recipient = message['recipient'];
+    if (id is! int || revision is! int || recipient is! String) return null;
+    return _PassRequest(id, revision, recipient);
   }
 }

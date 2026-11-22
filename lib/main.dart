@@ -126,7 +126,7 @@ class _LobbyPageState extends State<LobbyPage> {
                     child: const Text('Find nearby lobbies'),
                   ),
                 ] else if (game != null) ...[
-                  _ClassicRound(session: session, game: game),
+                  _ClassicGameView(session: session, game: game),
                 ] else if (snapshot != null) ...[
                   if (code != null)
                     SelectableText(
@@ -186,8 +186,8 @@ class _LobbyPageState extends State<LobbyPage> {
   }
 }
 
-class _ClassicRound extends StatelessWidget {
-  const _ClassicRound({required this.session, required this.game});
+class _ClassicGameView extends StatelessWidget {
+  const _ClassicGameView({required this.session, required this.game});
 
   final LobbySession session;
   final ClassicState game;
@@ -196,7 +196,9 @@ class _ClassicRound extends StatelessWidget {
   Widget build(BuildContext context) {
     final localHolds = game.holder == session.localPlayer;
     final headline = switch (game.phase) {
-      ClassicPhase.countdown => '${game.countdown}',
+      ClassicPhase.countdown => session.countdown == 0
+          ? 'Waiting for players…'
+          : '${session.countdown}',
       ClassicPhase.holding =>
         localHolds ? 'You have the bomb!' : '${game.holder} has the bomb!',
       ClassicPhase.elimination => 'Round ${game.round} over',
