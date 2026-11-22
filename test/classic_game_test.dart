@@ -23,7 +23,10 @@ void main() {
       expect(find.text('Waiting for Bea to return…'), findsOneWidget);
       expect(session.canPassTo('Cy'), isFalse);
       await tester.pump(const Duration(seconds: 7));
-      await nearby.reconnect('Bea', 'new-bea');
+      await nearby.reconnect('Bea', 'new-bea', available: false);
+      expect(session.game!.paused, isTrue);
+      await tester.pump(const Duration(seconds: 1));
+      await nearby.reconnect('Bea', 'new-bea', sequence: 1);
       expect(session.game!.holder, 'Ari');
       expect(session.canPassTo('Cy'), isTrue);
       expect(nearby.latest('gameState', to: 'new-bea')['holder'], 'Ari');
@@ -111,6 +114,55 @@ void main() {
     }
   });
 
+  testWidgets(
+      'departed spectators do not block the surviving players from voting',
+      (tester) async {
+    final nearby = NearbyTest(tester);
+    final session = nearby.session;
+    try {
+      await nearby.hostFour(guests: ['Bea', 'Cy', 'Dee', 'Eli']);
+      session.start();
+      for (final eliminated in ['Bea', 'Cy']) {
+        for (final guest in session.activePlayers.skip(1)) {
+          await nearby.event('payloadReceived', guest, {
+            'type': 'gameStateAck',
+            'revision': session.game!.revision,
+          });
+        }
+        await tester.pump(const Duration(seconds: 3));
+        session.pass(eliminated);
+        for (final guest in ['Dee', 'Eli']) {
+          await nearby.ack(guest, nearby.latest('gameRecord'));
+        }
+        await tester.pump(const Duration(seconds: 15));
+        for (final guest in ['Dee', 'Eli']) {
+          await nearby.ack(guest, nearby.latest('gameRecord'));
+        }
+        expect(session.game!.eliminated, contains(eliminated));
+        await nearby.event('endpointDisconnected', eliminated);
+        expect(session.game!.paused, isFalse);
+        await tester.pump(const Duration(seconds: 2));
+      }
+      for (final guest in ['Dee', 'Eli']) {
+        await nearby.event('payloadReceived', guest, {
+          'type': 'gameStateAck',
+          'revision': session.game!.revision,
+        });
+      }
+      await tester.pump(const Duration(seconds: 3));
+      await nearby.event('endpointDisconnected', 'Dee');
+      await tester.pump(const Duration(seconds: 10));
+      session.pass('Eli');
+      await nearby.ack('Eli', nearby.latest('gameRecord'));
+      expect(session.game!.holder, 'Eli');
+      await tester.pump(const Duration(seconds: 15));
+      await nearby.ack('Eli', nearby.latest('gameRecord'));
+      expect(nearby.latest('gameState', to: 'Eli')['winner'], 'Ari');
+    } finally {
+      await nearby.close();
+    }
+  });
+
   testWidgets('a guest reports app backgrounding and return to the Host',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -173,17 +225,30 @@ void main() {
           'players': ['Ari', 'Bea', 'Cy'],
           'started': true,
         },
+        'countdownMicros': 1400000,
         'state': {
           'type': 'gameState',
           'revision': 4,
           'round': 1,
-          'phase': 'holding',
+          'phase': 'countdown',
           'eliminated': <String>[],
-          'holder': 'Bea',
         },
       });
       expect(session.reconnecting, isFalse);
       expect(session.localPlayer, 'Bea');
+      expect(session.countdown, 2);
+      await tester.pump(const Duration(milliseconds: 1399));
+      expect(session.countdown, 1);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(nearby.latest('gameStateAck', to: 'new-endpoint')['revision'], 4);
+      await nearby.event('payloadReceived', 'new-endpoint', {
+        'type': 'gameState',
+        'revision': 5,
+        'round': 1,
+        'phase': 'holding',
+        'eliminated': <String>[],
+        'holder': 'Bea',
+      });
       expect(session.canPassTo('Cy'), isTrue);
     } finally {
       await nearby.close();
@@ -475,9 +540,10 @@ class NearbyTest {
     await tester.pump();
   }
 
-  Future<void> hostFour() async {
+  Future<void> hostFour(
+      {List<String> guests = const ['Bea', 'Cy', 'Dee']}) async {
     await session.host('Ari');
-    for (final name in ['Bea', 'Cy', 'Dee']) {
+    for (final name in guests) {
       await event('successfulConnection', name);
       await event('payloadReceived', name, {
         'type': 'join',
@@ -488,11 +554,14 @@ class NearbyTest {
     }
   }
 
-  Future<void> reconnect(String player, String endpoint) async {
+  Future<void> reconnect(String player, String endpoint,
+      {bool available = true, int sequence = 0}) async {
     await event('successfulConnection', endpoint);
     await event('payloadReceived', endpoint, {
       'type': 'gameReconnect',
       'reconnectToken': 'token-$player',
+      'available': available,
+      'sequence': sequence,
     });
   }
 

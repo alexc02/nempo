@@ -128,8 +128,9 @@ class ClassicGame {
   ClassicState? _pending;
   ClassicState? get pending => _pending;
   final _recordedBy = <String>{};
-  final _reconnectTimers = <String, Timer>{};
-  final _reconnectDeadlines = <String, Duration>{};
+  final _absentVoters = <String>{};
+  final _reconnectWindows = <String, ({Timer timer, Duration deadline})>{};
+  String? _interruptedPassTo;
   Timer? _phaseTimer;
   Duration? _deadline;
   Duration? _pausedAt;
@@ -225,23 +226,33 @@ class ClassicGame {
   void _propose(ClassicState state) {
     _pending = state;
     _recordedBy.clear();
-    if (!state.forfeited.contains(_roster.first)) {
+    if (_canVote(_roster.first)) {
       _recordedBy.add(_roster.first);
     }
     _record(state);
   }
+
+  // This is the voting group while the original Host is still in charge.
+  bool _canVote(String player) =>
+      !_state!.forfeited.contains(player) && !_absentVoters.contains(player);
 
   void acknowledge(String player, int revision) {
     final recorded = _pending;
     if (recorded == null ||
         recorded.revision != revision ||
         !_roster.contains(player) ||
-        recorded.forfeited.contains(player)) {
+        !_canVote(player)) {
       return;
     }
     _recordedBy.add(player);
-    if (_recordedBy.length <=
-        (_roster.length - recorded.forfeited.length) ~/ 2) {
+    _confirmIfRecorded();
+  }
+
+  void _confirmIfRecorded() {
+    final recorded = _pending;
+    if (recorded == null ||
+        _recordedBy.where(_canVote).length <=
+            _roster.where(_canVote).length ~/ 2) {
       return;
     }
     _pending = null;
@@ -262,8 +273,22 @@ class ClassicGame {
 
   void setAvailable(String player, bool available) {
     final state = _state!;
-    if (state.phase == ClassicPhase.winner || !_active.contains(player)) return;
-    final deadline = _reconnectDeadlines[player];
+    if (state.phase == ClassicPhase.winner ||
+        !_roster.contains(player) ||
+        state.forfeited.contains(player)) {
+      return;
+    }
+    if (available) {
+      _absentVoters.remove(player);
+    } else {
+      _absentVoters.add(player);
+      _recordedBy.remove(player);
+    }
+    if (state.eliminated.contains(player)) {
+      _confirmIfRecorded();
+      return;
+    }
+    final deadline = _reconnectWindows[player]?.deadline;
     if (deadline != null && _now() >= deadline) {
       _forfeit(player);
       return;
@@ -273,12 +298,18 @@ class ClassicGame {
       _removeReconnectTimer(player);
     } else {
       if (deadline != null) return;
-      _reconnectDeadlines[player] = _now() + reconnectWindow;
-      _reconnectTimers[player] = Timer(reconnectWindow, () => _forfeit(player));
+      _reconnectWindows[player] = (
+        deadline: _now() + reconnectWindow,
+        timer: Timer(reconnectWindow, () => _forfeit(player)),
+      );
       if (!state.paused) {
         _phaseTimer?.cancel();
         _pausedAt = _now();
-        // A proposal without a majority leaves the confirmed holder in place.
+        // Keep the confirmed holder during the pause. A validated pass can
+        // still precede the explosion once the game has resumed.
+        final pending = _pending;
+        _interruptedPassTo =
+            pending?.phase == ClassicPhase.holding ? pending?.holder : null;
         _pending = null;
         _recordedBy.clear();
       }
@@ -292,8 +323,7 @@ class ClassicGame {
   }
 
   void _removeReconnectTimer(String player) {
-    _reconnectTimers.remove(player)?.cancel();
-    _reconnectDeadlines.remove(player);
+    _reconnectWindows.remove(player)?.timer.cancel();
   }
 
   void _publishAvailability({String? forfeit}) {
@@ -308,12 +338,12 @@ class ClassicGame {
             ? ClassicPhase.countdown
             : state.phase;
     if (winner != null) {
-      for (final player in _reconnectTimers.keys.toList()) {
+      for (final player in _reconnectWindows.keys.toList()) {
         _removeReconnectTimer(player);
       }
     }
     if (newRound || winner != null) _deadline = null;
-    if (_reconnectTimers.isEmpty) {
+    if (_reconnectWindows.isEmpty) {
       final deadline = _deadline;
       final pausedAt = _pausedAt!;
       _pausedAt = null;
@@ -324,20 +354,35 @@ class ClassicGame {
         _schedulePhase(deadline - pausedAt, () => _countDown(state.round + 1));
       }
     }
-    _confirm(ClassicState(
+    final next = ClassicState(
       revision: state.revision + 1,
       round: state.round + (newRound ? 1 : 0),
       phase: phase,
       eliminated: [...state.eliminated, if (forfeit != null) forfeit],
       forfeited: [...state.forfeited, if (forfeit != null) forfeit],
-      unavailable: _reconnectTimers.keys,
+      unavailable: _reconnectWindows.keys,
       holder: phase == ClassicPhase.holding ? state.holder : null,
       previousSender:
           phase == ClassicPhase.holding && state.previousSender != forfeit
               ? state.previousSender
               : null,
       winner: winner,
-    ));
+    );
+    _confirm(next);
+    if (next.paused) return;
+    final recipient = _interruptedPassTo;
+    _interruptedPassTo = null;
+    if (next.phase == ClassicPhase.holding && survivors.contains(recipient)) {
+      _propose(ClassicState(
+        revision: next.revision + 1,
+        round: next.round,
+        phase: ClassicPhase.holding,
+        eliminated: next.eliminated,
+        forfeited: next.forfeited,
+        holder: recipient,
+        previousSender: next.holder,
+      ));
+    }
   }
 
   void _schedulePhase(Duration remaining, void Function() callback) {
@@ -353,8 +398,8 @@ class ClassicGame {
 
   void dispose() {
     _phaseTimer?.cancel();
-    for (final timer in _reconnectTimers.values) {
-      timer.cancel();
+    for (final window in _reconnectWindows.values) {
+      window.timer.cancel();
     }
   }
 }

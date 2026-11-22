@@ -60,14 +60,20 @@ class Lobby {
   Iterable<String> get guests => _guests.keys;
   String? guestName(String endpoint) => _guests[endpoint];
 
-  void reconnect(String player, String endpoint) {
-    final guests = {
-      for (final entry in _guests.entries)
-        (entry.value == player ? endpoint : entry.key): entry.value,
-    };
+  String? reconnect(String player, String endpoint) {
+    final current = _guests[endpoint];
+    if (current != null) return current == player ? endpoint : null;
+    String? previous;
+    final guests = <String, String>{};
+    for (final entry in _guests.entries) {
+      if (entry.value == player) previous = entry.key;
+      guests[entry.value == player ? endpoint : entry.key] = entry.value;
+    }
+    if (previous == null) return null;
     _guests
       ..clear()
       ..addAll(guests);
+    return previous;
   }
 
   bool get canStart => !_started && _guests.length + 1 >= minimumPlayers;
