@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'bomb_feedback.dart';
 import 'classic_game.dart';
 import 'lobby.dart';
 import 'lobby_session.dart';
@@ -31,23 +32,80 @@ class LobbyPage extends StatefulWidget {
 
 class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
   final _nickname = TextEditingController();
+  late BombFeedback _feedback;
+  bool _foreground = true;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _connectFeedback();
+  }
+
+  void _connectFeedback() {
+    widget.session.setForeground(_foreground);
+    _feedback = BombFeedback(widget.session)..setForeground(_foreground);
+  }
+
+  @override
+  void didUpdateWidget(LobbyPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session != widget.session) {
+      _feedback.dispose();
+      _connectFeedback();
+    }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    widget.session.setForeground(state == AppLifecycleState.resumed);
+    _foreground = state == AppLifecycleState.resumed;
+    if (!_foreground) _feedback.setForeground(false);
+    widget.session.setForeground(_foreground);
+    if (_foreground) _feedback.setForeground(true);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _feedback.dispose();
     _nickname.dispose();
     super.dispose();
+  }
+
+  void _showFeedbackSettings() {
+    final session = widget.session;
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Bomb feedback'),
+        content: ListenableBuilder(
+          listenable: session,
+          builder: (context, _) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SwitchListTile(
+                title: const Text('Sound'),
+                value: session.soundEnabled,
+                onChanged: session.setSoundEnabled,
+              ),
+              SwitchListTile(
+                title: const Text('Vibration'),
+                value: session.vibrationEnabled,
+                onChanged: session.setVibrationEnabled,
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Done'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _join(String endpoint, String host) async {
@@ -116,8 +174,19 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
         final game = session.game;
         final error = session.error;
         final code = session.code;
+        final recovering = session.reconnecting ||
+            (session.handingOff && game?.phase != ClassicPhase.winner);
         return Scaffold(
-          appBar: AppBar(title: const Text('Hot Potato')),
+          appBar: AppBar(
+            title: const Text('Hot Potato'),
+            actions: [
+              IconButton(
+                icon: const Icon(Icons.settings_outlined),
+                tooltip: 'Bomb feedback settings',
+                onPressed: _showFeedbackSettings,
+              ),
+            ],
+          ),
           body: SafeArea(
             child: ListView(
               padding: const EdgeInsets.all(24),
@@ -148,13 +217,14 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
                     onPressed: session.leave,
                     child: const Text('Start a new lobby'),
                   ),
-                ] else if (session.handingOff &&
-                    game?.phase != ClassicPhase.winner) ...[
-                  const Text('Waiting for the group to reconnect…'),
-                ] else if (session.reconnecting) ...[
-                  const Text('Reconnecting to the Host…'),
-                ] else if (game != null) ...[
-                  _ClassicGameView(session: session, game: game),
+                ] else if (recovering || game != null) ...[
+                  if (recovering)
+                    Text(session.handingOff
+                        ? 'Waiting for the group to reconnect…'
+                        : 'Reconnecting to the Host…'),
+                  if (game != null)
+                    _ClassicGameView(
+                        session: session, game: game, recovering: recovering),
                 ] else if (snapshot != null) ...[
                   if (code != null)
                     SelectableText(
@@ -217,23 +287,31 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
 }
 
 class _ClassicGameView extends StatelessWidget {
-  const _ClassicGameView({required this.session, required this.game});
+  const _ClassicGameView({
+    required this.session,
+    required this.game,
+    required this.recovering,
+  });
 
   final LobbySession session;
   final ClassicState game;
+  final bool recovering;
 
   @override
   Widget build(BuildContext context) {
     final localHolds = game.holder == session.localPlayer;
-    final headline = game.paused
+    final holder =
+        localHolds ? 'You have the bomb!' : '${game.holder} has the bomb!';
+    final paused = game.paused && !recovering;
+    final headline = paused
         ? 'Waiting for ${game.unavailable.join(', ')} to return…'
         : switch (game.phase) {
-            ClassicPhase.countdown => session.countdown == 0
-                ? 'Waiting for players…'
-                : '${session.countdown}',
-            ClassicPhase.holding => localHolds
-                ? 'You have the bomb!'
-                : '${game.holder} has the bomb!',
+            ClassicPhase.countdown => recovering
+                ? null
+                : session.countdown == 0
+                    ? 'Waiting for players…'
+                    : '${session.countdown}',
+            ClassicPhase.holding => holder,
             ClassicPhase.elimination => 'Round ${game.round} over',
             ClassicPhase.winner => '${game.winner} wins!',
           };
@@ -244,12 +322,15 @@ class _ClassicGameView extends StatelessWidget {
             game.phase != ClassicPhase.winner)
           Text('Round ${game.round}'),
         if (session.gameHost != null) Text('Host · ${session.gameHost}'),
-        Text(headline, style: Theme.of(context).textTheme.headlineMedium),
+        if (headline != null)
+          Text(headline, style: Theme.of(context).textTheme.headlineMedium),
+        if (paused && game.phase == ClassicPhase.holding) Text(holder),
         for (final name in game.eliminated.reversed)
           Text(game.forfeited.contains(name)
               ? '$name forfeited.'
               : '$name was eliminated.'),
         if (localHolds &&
+            !recovering &&
             !game.paused &&
             game.phase == ClassicPhase.holding) ...[
           const SizedBox(height: 16),

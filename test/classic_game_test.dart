@@ -9,6 +9,111 @@ import 'package:hot_potato/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets('bomb haptics follow the confirmed holder and local settings',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final preferences = await SharedPreferences.getInstance();
+    final nearby = NearbyTest(tester, preferences: preferences);
+    final session = nearby.session;
+    final haptics = <String>[];
+    nearby.messenger.setMockMethodCallHandler(SystemChannels.platform,
+        (call) async {
+      if (call.method == 'HapticFeedback.vibrate') {
+        haptics.add(call.arguments as String);
+      }
+      return null;
+    });
+    try {
+      await session.browse();
+      await nearby.event('onEndpointFound', 'Ari');
+      await session.join('Ari', 'Bea', '123456');
+      await nearby.event('successfulConnection', 'Ari');
+      await nearby.event('payloadReceived', 'Ari', {
+        'type': 'roster',
+        'revision': 3,
+        'players': ['Ari', 'Bea', 'Cy'],
+        'started': true,
+      });
+      await tester.pumpWidget(MaterialApp(home: LobbyPage(session: session)));
+
+      const holding = <String, Object>{
+        'type': 'gameState',
+        'revision': 2,
+        'round': 1,
+        'phase': 'holding',
+        'eliminated': <String>[],
+        'holder': 'Ari',
+        'remainingMicros': 11500000,
+      };
+      await nearby.event('payloadReceived', 'Ari', holding);
+      expect(find.text('Ari has the bomb!'), findsOneWidget);
+      expect(haptics, isEmpty);
+
+      final received = {
+        ...holding,
+        'revision': 3,
+        'holder': 'Bea',
+        'previousSender': 'Ari',
+      };
+      await nearby.event('payloadReceived', 'Ari', {
+        ...received,
+        'type': 'gameRecord',
+      });
+      expect(haptics, isEmpty);
+      await nearby.event('payloadReceived', 'Ari', received);
+      expect(haptics, ['HapticFeedbackType.lightImpact']);
+      await tester.pump(const Duration(seconds: 8));
+      haptics.clear();
+      await tester.pump(const Duration(milliseconds: 750));
+      expect(haptics.length, greaterThan(1));
+      expect(haptics, everyElement('HapticFeedbackType.mediumImpact'));
+
+      await tester.tap(find.byTooltip('Bomb feedback settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Vibration'));
+      await tester.pumpAndSettle();
+      expect(session.soundEnabled, isTrue);
+      haptics.clear();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(haptics, isEmpty);
+      await tester.tap(find.text('Sound'));
+      await tester.pumpAndSettle();
+      expect(session.soundEnabled, isFalse);
+      expect(session.vibrationEnabled, isFalse);
+      await tester.tap(find.text('Vibration'));
+      await tester.pumpAndSettle();
+      expect(session.soundEnabled, isFalse);
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      expect(find.text('You have the bomb!'), findsOneWidget);
+
+      const elimination = {
+        'type': 'gameState',
+        'revision': 4,
+        'round': 1,
+        'phase': 'elimination',
+        'eliminated': ['Bea'],
+        'remainingMicros': 2000000,
+      };
+      haptics.clear();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await nearby.event('payloadReceived', 'Ari', elimination);
+      expect(find.text('Bea was eliminated.'), findsOneWidget);
+      expect(haptics, isEmpty);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await nearby.event('payloadReceived', 'Ari', elimination);
+      await tester.pump(const Duration(seconds: 1));
+      expect(haptics, ['HapticFeedbackType.heavyImpact']);
+    } finally {
+      await nearby.close();
+      nearby.messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+    }
+    final newSession = LobbySession(preferences: preferences);
+    expect(newSession.soundEnabled, isFalse);
+    expect(newSession.vibrationEnabled, isTrue);
+    newSession.dispose();
+  });
+
   testWidgets('a phone ends the game after ten seconds without a majority',
       (tester) async {
     final nearby = NearbyTest(tester);

@@ -228,7 +228,7 @@ extension on LobbySession {
   void _confirmClock() {
     final frame = _clockFrame;
     if (frame == null || _clockVotes.length < _majority) return;
-    _confirmedFrame = frame;
+    _setConfirmedFrame(frame);
     _lastQuorumHeard = _gameTime();
     _clockFrame = null;
     _broadcast(frame.toJson('gameClockConfirmed'));
@@ -344,6 +344,7 @@ extension on LobbySession {
     _recordWitnesses.clear();
     _clockFrame = null;
     _passRequest = null;
+    _guestBombDeadline = null;
     _checkpoint = frame.checkpoint;
     _game?.dispose();
     _game = null;
@@ -493,7 +494,7 @@ extension on LobbySession {
             pulse.checkpoint > (_confirmedFrame?.checkpoint ?? -1)) {
           _lastHostHeard = _gameTime();
           if (pulse.state.revision == _confirmedGame?.revision) {
-            _confirmedFrame = pulse;
+            _setConfirmedFrame(pulse);
           }
         }
         _receiveGameFromHost(endpoint, {
@@ -514,7 +515,9 @@ extension on LobbySession {
     } else if (type == 'gameClockConfirmed') {
       _lastHostHeard = _gameTime();
       if (frame.state.revision == _confirmedGame?.revision &&
-          frame.compareTo(_confirmedFrame!) > 0) _confirmedFrame = frame;
+          frame.compareTo(_confirmedFrame!) > 0) {
+        _setConfirmedFrame(frame);
+      }
     }
     return true;
   }
@@ -549,6 +552,7 @@ extension on LobbySession {
     _hostGrants = const [];
     _electionMembers = const [];
     _confirmedFrame = null;
+    _guestBombDeadline = null;
     _recordedFrame = null;
     _recordWitnesses.clear();
     _clockFrame = null;

@@ -58,6 +58,8 @@ class LobbySession extends ChangeNotifier {
 
   static const _joinTimeout = Duration(seconds: 15);
   static const _savedGuestKey = 'classicGuest';
+  static const _soundKey = 'bombSound';
+  static const _vibrationKey = 'bombVibration';
   late final NearbyLobby _nearby;
   final SharedPreferences? _preferences;
   final _discovered = <String, ({String name, String lobbyId})>{};
@@ -74,8 +76,11 @@ class LobbySession extends ChangeNotifier {
 
   final Random _gameRandom;
   late final Duration Function() _gameTime;
+  late bool _soundEnabled = _preferences?.getBool(_soundKey) ?? true;
+  late bool _vibrationEnabled = _preferences?.getBool(_vibrationKey) ?? true;
   ClassicGame? _game;
   ClassicState? get _confirmedGame => _confirmedFrame?.state;
+  Duration? _guestBombDeadline;
   final _unconfirmedGame = <String>{};
   Timer? _gameRetry;
   Timer? _passBackTimer;
@@ -149,6 +154,46 @@ class LobbySession extends ChangeNotifier {
   int get countdown => _countdown;
   bool get passing => _passRequest != null;
   bool get reconnecting => _reconnecting != null;
+  bool get soundEnabled => _soundEnabled;
+  bool get vibrationEnabled => _vibrationEnabled;
+  bool get gameOpen =>
+      screen != LobbyScreen.home &&
+      !_gameAbandoned &&
+      (game != null || (snapshot?.started ?? false) || reconnecting);
+
+  ClassicState? get _localHoldingState {
+    final state = game;
+    if (state == null ||
+        state.phase != ClassicPhase.holding ||
+        state.holder != localPlayer ||
+        state.paused ||
+        handingOff ||
+        reconnecting ||
+        gameAbandoned ||
+        !_foreground) {
+      return null;
+    }
+    return state;
+  }
+
+  Duration? get localBombTime {
+    if (_localHoldingState == null) return null;
+    final remaining = _game?.remaining ?? _guestBombDeadline! - _gameTime();
+    return remaining < Duration.zero ? Duration.zero : remaining;
+  }
+
+  void setSoundEnabled(bool enabled) {
+    _soundEnabled = enabled;
+    unawaited(_preferences?.setBool(_soundKey, enabled));
+    notifyListeners();
+  }
+
+  void setVibrationEnabled(bool enabled) {
+    _vibrationEnabled = enabled;
+    unawaited(_preferences?.setBool(_vibrationKey, enabled));
+    notifyListeners();
+  }
+
   Iterable<String> get _connectedGuests => _lobby!.guests.where((endpoint) =>
       _connections.contains(endpoint) &&
       !_admissionTimers.containsKey(endpoint));
@@ -158,16 +203,9 @@ class LobbySession extends ChangeNotifier {
       ];
 
   bool canPassTo(String recipient) {
-    final state = _confirmedGame;
+    final state = _localHoldingState;
     final active = activePlayers;
     return state != null &&
-        state.phase == ClassicPhase.holding &&
-        !state.paused &&
-        !reconnecting &&
-        !handingOff &&
-        !_gameAbandoned &&
-        _foreground &&
-        state.holder == _localPlayer &&
         !passing &&
         recipient != _localPlayer &&
         active.contains(recipient) &&
@@ -872,7 +910,7 @@ class LobbySession extends ChangeNotifier {
   void _showConfirmedGame(GameFrame frame, {Duration? countdownRemaining}) {
     final previous = _confirmedGame;
     final state = frame.state;
-    _confirmedFrame = frame;
+    _setConfirmedFrame(frame);
     _recordWitnesses.removeWhere((revision, _) => revision <= state.revision);
     _countdownTimer?.cancel();
     _countdownTimer = null;
@@ -905,6 +943,24 @@ class LobbySession extends ChangeNotifier {
     _passRequest = null;
     _updatePassBack(previous, state);
     notifyListeners();
+  }
+
+  void _setConfirmedFrame(GameFrame frame) {
+    final previous = _confirmedGame;
+    _confirmedFrame = frame;
+    final state = frame.state;
+    if (_game != null || state.phase != ClassicPhase.holding || state.paused) {
+      _guestBombDeadline = null;
+      return;
+    }
+    final deadline = _gameTime() + frame.remaining;
+    final earlier = _guestBombDeadline;
+    // A delayed checkpoint from the same running round cannot extend its fuse.
+    if (previous?.round != state.round ||
+        earlier == null ||
+        deadline < earlier) {
+      _guestBombDeadline = deadline;
+    }
   }
 
   void _updatePassBack(ClassicState? previous, ClassicState state) {
