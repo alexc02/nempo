@@ -82,8 +82,7 @@ class ClassicState {
     ChallengeProgress? challenge;
     if (questionId != null || answered != null) {
       if (questionId is! int ||
-          questionId < 0 ||
-          questionId >= questions.length ||
+          !questions.containsKey(questionId) ||
           answered is! bool ||
           (answered && phase != ClassicPhase.holding)) {
         return null;
@@ -277,10 +276,11 @@ class ClassicGame {
   ChallengeProgress? _nextQuestion() {
     if (_mode == GameMode.classic) return null;
     final current = _state!.challenge;
-    final id = current == null
-        ? _random.nextInt(questions.length)
-        : (current.questionId + 1) % questions.length;
-    return (questionId: id, answered: false);
+    final index = current == null
+        ? _random.nextInt(questionOrder.length)
+        : (questionOrder.indexOf(current.questionId) + 1) %
+            questionOrder.length;
+    return (questionId: questionOrder[index], answered: false);
   }
 
   bool answer(String player, int option, int revision) {
@@ -294,7 +294,7 @@ class ClassicGame {
         state.holder != player) {
       return false;
     }
-    final question = questions[challenge.questionId];
+    final question = questions[challenge.questionId]!;
     if (option < 0 || option >= question.english.options.length) return false;
     final pending = _pending;
     if (pending != null) {
@@ -304,7 +304,8 @@ class ClassicGame {
           pending.challenge != challenge;
     }
     if (_now() >= _deadline!) return false;
-    _propose(ClassicState(
+    final correct = option == question.correctOption;
+    final next = ClassicState(
       revision: revision + 1,
       round: state.round,
       phase: state.phase,
@@ -313,10 +314,16 @@ class ClassicGame {
       forfeited: state.forfeited,
       holder: state.holder,
       previousSender: state.previousSender,
-      challenge: option == question.correctOption
+      challenge: correct
           ? (questionId: challenge.questionId, answered: true)
           : _nextQuestion(),
-    ));
+    );
+    if (correct) {
+      _propose(next);
+    } else {
+      // A replacement question leaves ownership and passing eligibility intact.
+      _confirm(next);
+    }
     return true;
   }
 
@@ -343,18 +350,22 @@ class ClassicGame {
             now < _receivedAt + passBackDelay)) {
       return false;
     }
+    _proposePass(state, recipient);
+    return true;
+  }
+
+  void _proposePass(ClassicState state, String recipient) {
     _propose(ClassicState(
-      revision: revision + 1,
+      revision: state.revision + 1,
       round: state.round,
       phase: ClassicPhase.holding,
       eliminated: state.eliminated,
       members: state.members,
       forfeited: state.forfeited,
       holder: recipient,
-      previousSender: sender,
+      previousSender: state.holder,
       challenge: _nextQuestion(),
     ));
-    return true;
   }
 
   void _explode() {
@@ -540,18 +551,10 @@ class ClassicGame {
     if (next.paused) return;
     final recipient = _interruptedPassTo;
     _interruptedPassTo = null;
-    if (next.phase == ClassicPhase.holding && survivors.contains(recipient)) {
-      _propose(ClassicState(
-        revision: next.revision + 1,
-        round: next.round,
-        phase: ClassicPhase.holding,
-        eliminated: next.eliminated,
-        members: next.members,
-        forfeited: next.forfeited,
-        holder: recipient,
-        previousSender: next.holder,
-        challenge: _nextQuestion(),
-      ));
+    if (next.phase == ClassicPhase.holding &&
+        recipient != null &&
+        survivors.contains(recipient)) {
+      _proposePass(next, recipient);
     }
   }
 

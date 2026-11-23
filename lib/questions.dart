@@ -15,10 +15,10 @@ class Question {
       };
 }
 
-// Keep entries in the same order across releases so phones can share IDs.
+// Keep question IDs stable across releases so phones can share them.
 // Both languages use the same option order, so a tap needs only an index.
-const questions = [
-  Question(
+const questions = {
+  0: Question(
     (
       prompt: 'Which planet is known as the Red Planet?',
       options: ['Venus', 'Mars', 'Jupiter', 'Mercury']
@@ -29,7 +29,7 @@ const questions = [
     ),
     1,
   ),
-  Question(
+  1: Question(
     (
       prompt: 'How many days are in a week?',
       options: ['Five', 'Six', 'Seven', 'Eight']
@@ -40,7 +40,7 @@ const questions = [
     ),
     2,
   ),
-  Question(
+  2: Question(
     (
       prompt: 'What is the capital of Italy?',
       options: ['Rome', 'Milan', 'Venice', 'Naples']
@@ -51,7 +51,7 @@ const questions = [
     ),
     0,
   ),
-  Question(
+  3: Question(
     (
       prompt: 'How many sides does a triangle have?',
       options: ['Six', 'Four', 'Five', 'Three']
@@ -62,7 +62,7 @@ const questions = [
     ),
     3,
   ),
-  Question(
+  4: Question(
     (
       prompt: 'Which animal makes honey?',
       options: ['Bee', 'Ant', 'Butterfly', 'Ladybug']
@@ -73,7 +73,7 @@ const questions = [
     ),
     0,
   ),
-  Question(
+  5: Question(
     (
       prompt: 'Which ocean is the largest?',
       options: ['Atlantic', 'Indian', 'Arctic', 'Pacific']
@@ -84,7 +84,7 @@ const questions = [
     ),
     3,
   ),
-  Question(
+  6: Question(
     (
       prompt: 'What is frozen water called?',
       options: ['Fog', 'Ice', 'Steam', 'Rain']
@@ -95,7 +95,7 @@ const questions = [
     ),
     1,
   ),
-  Question(
+  7: Question(
     (
       prompt: 'Which country has the city of Paris?',
       options: ['Spain', 'Germany', 'France', 'Belgium']
@@ -106,7 +106,7 @@ const questions = [
     ),
     2,
   ),
-  Question(
+  8: Question(
     (
       prompt: 'How many legs does a spider have?',
       options: ['Six', 'Eight', 'Ten', 'Twelve']
@@ -117,7 +117,7 @@ const questions = [
     ),
     1,
   ),
-  Question(
+  9: Question(
     (
       prompt: 'What do we call a baby dog?',
       options: ['Calf', 'Kitten', 'Puppy', 'Chick']
@@ -128,7 +128,7 @@ const questions = [
     ),
     2,
   ),
-  Question(
+  10: Question(
     (
       prompt: 'Which month comes after April?',
       options: ['May', 'June', 'March', 'July']
@@ -139,7 +139,7 @@ const questions = [
     ),
     0,
   ),
-  Question(
+  11: Question(
     (
       prompt: 'Which shape has no corners?',
       options: ['Square', 'Triangle', 'Circle', 'Rectangle']
@@ -150,7 +150,7 @@ const questions = [
     ),
     2,
   ),
-  Question(
+  12: Question(
     (
       prompt: 'Which instrument has black and white keys?',
       options: ['Violin', 'Trumpet', 'Drum', 'Piano']
@@ -161,7 +161,7 @@ const questions = [
     ),
     3,
   ),
-  Question(
+  13: Question(
     (
       prompt: 'Which fruit grows in bunches on a vine?',
       options: ['Apples', 'Pears', 'Grapes', 'Peaches']
@@ -172,7 +172,7 @@ const questions = [
     ),
     2,
   ),
-  Question(
+  14: Question(
     (
       prompt: 'What is the capital of Romania?',
       options: ['Bucharest', 'Brașov', 'Iași', 'Timișoara']
@@ -183,7 +183,7 @@ const questions = [
     ),
     0,
   ),
-  Question(
+  15: Question(
     (
       prompt: 'Which sport uses a net and a shuttlecock?',
       options: ['Basketball', 'Handball', 'Volleyball', 'Badminton']
@@ -194,7 +194,7 @@ const questions = [
     ),
     3,
   ),
-  Question(
+  16: Question(
     (
       prompt: 'Which sense do you use to hear music?',
       options: ['Sight', 'Hearing', 'Smell', 'Taste']
@@ -205,7 +205,7 @@ const questions = [
     ),
     1,
   ),
-  Question(
+  17: Question(
     (
       prompt: 'How many minutes are in an hour?',
       options: ['Thirty', 'Forty', 'Sixty', 'One hundred']
@@ -216,7 +216,7 @@ const questions = [
     ),
     2,
   ),
-  Question(
+  18: Question(
     (
       prompt: 'Which animal has a trunk?',
       options: ['Elephant', 'Lion', 'Zebra', 'Giraffe']
@@ -227,7 +227,7 @@ const questions = [
     ),
     0,
   ),
-  Question(
+  19: Question(
     (
       prompt: 'Which star is closest to Earth?',
       options: ['Sirius', 'Polaris', 'Vega', 'The Sun']
@@ -238,4 +238,6 @@ const questions = [
     ),
     3,
   ),
-];
+};
+
+final questionOrder = List<int>.unmodifiable(questions.keys);

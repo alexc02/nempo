@@ -294,8 +294,10 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
                   if (snapshot.started)
                     Text(strings('Waiting for the Host to start the round…'))
                   else if (code != null) ...[
-                    if (!session.canStart)
-                      Text(strings('Three players are needed to start.')),
+                    if (snapshot.players.length < Lobby.minimumPlayers)
+                      Text(strings('Three players are needed to start.'))
+                    else if (session.waitingForMode)
+                      Text(strings('Waiting for players to receive the mode…')),
                     FilledButton(
                       onPressed: session.canStart ? session.start : null,
                       child: Text(strings('Start game')),

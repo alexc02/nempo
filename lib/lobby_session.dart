@@ -70,6 +70,7 @@ class LobbySession extends ChangeNotifier {
   final _unconfirmedRoster = <String>{};
   Timer? _rosterRetry;
   Lobby? _lobby;
+  bool _modeChanged = false;
   LobbySnapshot? _remoteSnapshot;
   String? _hostEndpoint;
   Map<String, Object>? _joinRequest;
@@ -148,7 +149,8 @@ class LobbySession extends ChangeNotifier {
 
   LobbySnapshot? get snapshot => _lobby?.snapshot ?? _remoteSnapshot;
   String? get code => _lobby?.code;
-  bool get canStart => _lobby?.canStart ?? false;
+  bool get canStart => (_lobby?.canStart ?? false) && !waitingForMode;
+  bool get waitingForMode => _modeChanged && _unconfirmedRoster.isNotEmpty;
   bool get joining => _joining != null;
   ClassicState? get game => _confirmedGame;
   String? get localPlayer => _localPlayer;
@@ -168,7 +170,7 @@ class LobbySession extends ChangeNotifier {
     }
     final challenge = state.challenge;
     if (challenge == null) return null;
-    return questions[challenge.questionId].inLanguage(language);
+    return questions[challenge.questionId]!.inLanguage(language);
   }
 
   bool get canAnswer =>
@@ -431,8 +433,10 @@ class LobbySession extends ChangeNotifier {
       }
       if (message['type'] == 'rosterAck') {
         if (message['revision'] == lobby.snapshot.revision) {
+          final wasWaiting = waitingForMode;
           _unconfirmedRoster.remove(endpoint);
           _stopRosterRetryIfConfirmed();
+          if (wasWaiting && !waitingForMode) notifyListeners();
         }
         return;
       }
@@ -740,12 +744,15 @@ class LobbySession extends ChangeNotifier {
   }
 
   void selectMode(GameMode mode) {
-    if (_lobby?.selectMode(mode) ?? false) _publishRoster();
+    if (!(_lobby?.selectMode(mode) ?? false)) return;
+    _modeChanged = true;
+    _publishRoster();
   }
 
   void start() {
     final lobby = _lobby;
-    if (lobby == null || !lobby.start()) return;
+    if (lobby == null || waitingForMode || !lobby.start()) return;
+    _modeChanged = false;
     final identity = _GuestIdentity(_lobbyId!, lobby.host, _newToken());
     _guestIdentity = identity;
     _reconnectPlayers[identity.token] = identity.player;
@@ -863,11 +870,9 @@ class LobbySession extends ChangeNotifier {
       if (message['sequence'] == _presenceSequence) _presencePending = false;
       return;
     }
-    if (type == 'gamePassRejected' || type == 'gameAnswerRejected') {
-      final request = _holderRequest;
-      if (request != null &&
-          request.rejectionType == type &&
-          request.id == message['requestId']) {
+    final request = _holderRequest;
+    if (request != null && type == request.rejectionType) {
+      if (request.id == message['requestId']) {
         _holderRequest = null;
         notifyListeners();
       }
@@ -1187,6 +1192,7 @@ class LobbySession extends ChangeNotifier {
     _forgetGuest();
     _localPlayer = null;
     _lobby = null;
+    _modeChanged = false;
     _remoteSnapshot = null;
     _hostEndpoint = null;
     _clearJoinAttempt();

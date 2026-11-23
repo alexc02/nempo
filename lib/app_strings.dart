@@ -56,6 +56,8 @@ const _romanian = {
       'Așteptăm ca gazda să înceapă runda…',
   'Three players are needed to start.':
       'Sunt necesari trei jucători pentru a începe.',
+  'Waiting for players to receive the mode…':
+      'Așteptăm ca jucătorii să primească modul de joc…',
   'Start game': 'Începe jocul',
   'Joining the lobby…': 'Se intră în lobby…',
   'Looking for nearby lobbies…': 'Se caută lobby-uri în apropiere…',

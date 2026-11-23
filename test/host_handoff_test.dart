@@ -74,10 +74,19 @@ void main() {
     try {
       await mesh.joinLobby();
       await showLobby(host);
+      mesh.drop =
+          (from, to, message) => to == 'Bea' && message['type'] == 'roster';
       await tester.tap(find.byType(DropdownButton<GameMode>));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Question Challenge').last);
       await tester.pumpAndSettle();
+      expect(guest.snapshot!.mode, GameMode.classic);
+      expect(host.canStart, isFalse);
+      host.start();
+      expect(host.snapshot!.started, isFalse);
+      mesh.drop = null;
+      await tester.pump(const Duration(seconds: 2));
+      expect(host.canStart, isTrue);
 
       await showLobby(guest);
       expect(find.text('Game mode · Question Challenge'), findsOneWidget);
@@ -141,9 +150,12 @@ void main() {
       await mesh.start(mode: GameMode.questionChallenge);
       final host = mesh['Ari'];
       await tester.pump(const Duration(seconds: 4));
+      mesh.drop = (from, to, message) => message['type'] == 'gameRecordAck';
       host.answer(0); // Venus, a wrong answer.
       await tester.pump();
       expect(host.question!.prompt, 'How many days are in a week?');
+      expect(mesh['Bea'].game!.revision, host.game!.revision);
+      mesh.drop = null;
       expect(host.canPassTo('Bea'), isFalse);
       await tester.pump(const Duration(milliseconds: 10999));
       expect(host.game!.eliminated, isEmpty);
