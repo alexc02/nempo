@@ -1,24 +1,30 @@
 import 'dart:math';
 
+enum GameMode { classic, questionChallenge }
+
 class LobbySnapshot {
-  LobbySnapshot(this.revision, Iterable<String> players, this.started)
+  LobbySnapshot(this.revision, Iterable<String> players, this.started,
+      {this.mode = GameMode.classic})
       : players = List.unmodifiable(players);
 
   final int revision;
   final List<String> players;
   final bool started;
+  final GameMode mode;
 
   Map<String, Object> toJson() => {
         'type': 'roster',
         'revision': revision,
         'players': players,
         'started': started,
+        'mode': mode.name,
       };
 
   static LobbySnapshot? fromJson(Map<String, dynamic> value) {
     final revision = value['revision'];
     final players = value['players'];
     final started = value['started'];
+    final mode = GameMode.values.asNameMap()[value['mode'] ?? 'classic'];
     if (revision is! int ||
         revision < 0 ||
         players is! List ||
@@ -26,10 +32,11 @@ class LobbySnapshot {
         players.length > Lobby.capacity ||
         players.any((player) => player is! String) ||
         started is! bool ||
+        mode == null ||
         (started && players.length < Lobby.minimumPlayers)) {
       return null;
     }
-    return LobbySnapshot(revision, players.cast<String>(), started);
+    return LobbySnapshot(revision, players.cast<String>(), started, mode: mode);
   }
 }
 
@@ -65,11 +72,13 @@ class Lobby {
   final Map<String, String> _guests = {};
   int _revision = 0;
   bool _started = false;
+  GameMode _mode = GameMode.classic;
   LobbySnapshot? _startedSnapshot;
 
   LobbySnapshot get snapshot =>
       _startedSnapshot ??
-      LobbySnapshot(_revision, [host, ..._guests.values], _started);
+      LobbySnapshot(_revision, [host, ..._guests.values], _started,
+          mode: _mode);
 
   Iterable<String> get guests => _guests.keys;
   String? guestName(String endpoint) => _guests[endpoint];
@@ -111,6 +120,13 @@ class Lobby {
 
   bool leave(String endpoint) {
     if (_started || _guests.remove(endpoint) == null) return false;
+    _revision++;
+    return true;
+  }
+
+  bool selectMode(GameMode mode) {
+    if (_started || mode == _mode) return false;
+    _mode = mode;
     _revision++;
     return true;
   }

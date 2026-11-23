@@ -1,7 +1,12 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'lobby.dart';
+import 'questions.dart';
+
 enum ClassicPhase { countdown, holding, elimination, winner }
+
+typedef ChallengeProgress = ({int questionId, bool answered});
 
 class ClassicState {
   ClassicState({
@@ -15,6 +20,7 @@ class ClassicState {
     this.holder,
     this.previousSender,
     this.winner,
+    this.challenge,
   })  : eliminated = List.unmodifiable(eliminated),
         forfeited = List.unmodifiable(forfeited),
         unavailable = List.unmodifiable(unavailable);
@@ -29,6 +35,10 @@ class ClassicState {
   final String? holder;
   final String? previousSender;
   final String? winner;
+  // Retain the last question between rounds so the next receipt can advance.
+  final ChallengeProgress? challenge;
+
+  bool get passUnlocked => challenge?.answered ?? true;
 
   bool get paused => unavailable.isNotEmpty;
 
@@ -47,6 +57,10 @@ class ClassicState {
         if (holder != null) 'holder': holder!,
         if (previousSender != null) 'previousSender': previousSender!,
         if (winner != null) 'winner': winner!,
+        if (challenge case final progress?) ...{
+          'questionId': progress.questionId,
+          'answerConfirmed': progress.answered,
+        },
       };
 
   static ClassicState? fromJson(
@@ -63,6 +77,19 @@ class ClassicState {
     final members = message['members'];
     final previousSender = message['previousSender'];
     final winner = message['winner'];
+    final questionId = message['questionId'];
+    final answered = message['answerConfirmed'];
+    ChallengeProgress? challenge;
+    if (questionId != null || answered != null) {
+      if (questionId is! int ||
+          questionId < 0 ||
+          questionId >= questions.length ||
+          answered is! bool ||
+          (answered && phase != ClassicPhase.holding)) {
+        return null;
+      }
+      challenge = (questionId: questionId, answered: answered);
+    }
     if (revision is! int ||
         revision < 1 ||
         round is! int ||
@@ -109,6 +136,7 @@ class ClassicState {
       holder: phase == ClassicPhase.holding ? holder as String : null,
       previousSender: previousSender as String?,
       winner: phase == ClassicPhase.winner ? winner as String : null,
+      challenge: challenge,
     );
   }
 }
@@ -121,11 +149,13 @@ class ClassicGame {
     required void Function(ClassicState) publish,
     required void Function(ClassicState) record,
     String? host,
+    GameMode mode = GameMode.classic,
   })  : _roster = List.unmodifiable(roster),
         _random = random,
         _now = now,
         _publish = publish,
         _record = record,
+        _mode = mode,
         _host = host ?? roster.first;
 
   static const passBackDelay = Duration(seconds: 1);
@@ -133,6 +163,7 @@ class ClassicGame {
 
   final List<String> _roster;
   final String _host;
+  final GameMode _mode;
   final Random _random;
   final Duration Function() _now;
   final void Function(ClassicState) _publish;
@@ -205,6 +236,7 @@ class ClassicGame {
       holder: state.holder,
       previousSender: state.previousSender,
       winner: state.winner,
+      challenge: state.challenge,
     ));
   }
 
@@ -217,6 +249,7 @@ class ClassicGame {
       eliminated: _state?.eliminated ?? [],
       members: _state?.members,
       forfeited: _state?.forfeited ?? [],
+      challenge: _state?.challenge,
     ));
   }
 
@@ -237,7 +270,54 @@ class ClassicGame {
       members: _state!.members,
       forfeited: _state!.forfeited,
       holder: holder,
+      challenge: _nextQuestion(),
     ));
+  }
+
+  ChallengeProgress? _nextQuestion() {
+    if (_mode == GameMode.classic) return null;
+    final current = _state!.challenge;
+    final id = current == null
+        ? _random.nextInt(questions.length)
+        : (current.questionId + 1) % questions.length;
+    return (questionId: id, answered: false);
+  }
+
+  bool answer(String player, int option, int revision) {
+    final state = _state!;
+    final challenge = state.challenge;
+    if (challenge == null ||
+        challenge.answered ||
+        state.phase != ClassicPhase.holding ||
+        state.paused ||
+        state.revision != revision ||
+        state.holder != player) {
+      return false;
+    }
+    final question = questions[challenge.questionId];
+    if (option < 0 || option >= question.english.options.length) return false;
+    final pending = _pending;
+    if (pending != null) {
+      // A retry of an answer waits on its original proposal.
+      return pending.phase == ClassicPhase.holding &&
+          pending.holder == player &&
+          pending.challenge != challenge;
+    }
+    if (_now() >= _deadline!) return false;
+    _propose(ClassicState(
+      revision: revision + 1,
+      round: state.round,
+      phase: state.phase,
+      eliminated: state.eliminated,
+      members: state.members,
+      forfeited: state.forfeited,
+      holder: state.holder,
+      previousSender: state.previousSender,
+      challenge: option == question.correctOption
+          ? (questionId: challenge.questionId, answered: true)
+          : _nextQuestion(),
+    ));
+    return true;
   }
 
   bool pass(String sender, String recipient, int revision) {
@@ -246,6 +326,7 @@ class ClassicGame {
         state.paused ||
         state.revision != revision ||
         state.holder != sender ||
+        !state.passUnlocked ||
         sender == recipient ||
         !_active.contains(recipient)) {
       return false;
@@ -271,6 +352,7 @@ class ClassicGame {
       forfeited: state.forfeited,
       holder: recipient,
       previousSender: sender,
+      challenge: _nextQuestion(),
     ));
     return true;
   }
@@ -294,7 +376,15 @@ class ClassicGame {
       members: state.members,
       forfeited: state.forfeited,
       winner: survivors.length == 1 ? survivors.single : null,
+      challenge: _lastQuestion(state),
     ));
+  }
+
+  ChallengeProgress? _lastQuestion(ClassicState state) {
+    final challenge = state.challenge;
+    return challenge == null
+        ? null
+        : (questionId: challenge.questionId, answered: false);
   }
 
   void _propose(ClassicState state) {
@@ -332,10 +422,10 @@ class ClassicGame {
       }
       return;
     }
-    _receivedAt = _now();
+    if (recorded.holder != _state!.holder) _receivedAt = _now();
     _confirm(recorded);
     if (recorded.phase == ClassicPhase.holding) {
-      if (_receivedAt >= _deadline!) _explode();
+      if (_now() >= _deadline!) _explode();
     } else {
       _phaseTimer?.cancel();
       if (recorded.phase == ClassicPhase.elimination) {
@@ -376,8 +466,10 @@ class ClassicGame {
         // Keep the confirmed holder during the pause. A validated pass can
         // still precede the explosion once the game has resumed.
         final pending = _pending;
-        _interruptedPassTo =
-            pending?.phase == ClassicPhase.holding ? pending?.holder : null;
+        _interruptedPassTo = pending?.phase == ClassicPhase.holding &&
+                pending?.holder != state.holder
+            ? pending?.holder
+            : null;
         _pending = null;
         _recordedBy.clear();
       }
@@ -440,6 +532,9 @@ class ClassicGame {
               ? state.previousSender
               : null,
       winner: winner,
+      challenge: phase == ClassicPhase.holding
+          ? state.challenge
+          : _lastQuestion(state),
     );
     _confirm(next);
     if (next.paused) return;
@@ -455,6 +550,7 @@ class ClassicGame {
         forfeited: next.forfeited,
         holder: recipient,
         previousSender: next.holder,
+        challenge: _nextQuestion(),
       ));
     }
   }

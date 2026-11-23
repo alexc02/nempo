@@ -2,21 +2,32 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'app_strings.dart';
 import 'bomb_feedback.dart';
 import 'classic_game.dart';
 import 'lobby.dart';
 import 'lobby_session.dart';
+import 'questions.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final session =
       LobbySession(preferences: await SharedPreferences.getInstance());
-  runApp(MaterialApp(
-    title: 'Hot Potato',
-    theme: ThemeData(colorSchemeSeed: Colors.deepOrange),
-    home: LobbyPage(session: session),
+  final theme = ThemeData(colorSchemeSeed: Colors.deepOrange);
+  runApp(ListenableBuilder(
+    listenable: session,
+    child: LobbyPage(session: session),
+    builder: (context, home) => MaterialApp(
+      title: 'Hot Potato',
+      locale: Locale(session.language == PlayerLanguage.romanian ? 'ro' : 'en'),
+      supportedLocales: const [Locale('en'), Locale('ro')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      theme: theme,
+      home: home,
+    ),
   ));
   unawaited(session.restoreGame());
 }
@@ -74,48 +85,69 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  void _showFeedbackSettings() {
+  void _showSettings() {
     final session = widget.session;
     showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Bomb feedback'),
-        content: ListenableBuilder(
-          listenable: session,
-          builder: (context, _) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SwitchListTile(
-                title: const Text('Sound'),
-                value: session.soundEnabled,
-                onChanged: session.setSoundEnabled,
-              ),
-              SwitchListTile(
-                title: const Text('Vibration'),
-                value: session.vibrationEnabled,
-                onChanged: session.setVibrationEnabled,
+      builder: (context) => ListenableBuilder(
+        listenable: session,
+        builder: (context, _) {
+          final strings = AppStrings(session.language);
+          return AlertDialog(
+            title: Text(strings('Settings')),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(strings('Language')),
+                DropdownButton<PlayerLanguage>(
+                  isExpanded: true,
+                  value: session.language,
+                  items: const [
+                    DropdownMenuItem(
+                      value: PlayerLanguage.english,
+                      child: Text('English'),
+                    ),
+                    DropdownMenuItem(
+                      value: PlayerLanguage.romanian,
+                      child: Text('Română'),
+                    ),
+                  ],
+                  onChanged: (language) => session.setLanguage(language!),
+                ),
+                SwitchListTile(
+                  title: Text(strings('Sound')),
+                  value: session.soundEnabled,
+                  onChanged: session.setSoundEnabled,
+                ),
+                SwitchListTile(
+                  title: Text(strings('Vibration')),
+                  value: session.vibrationEnabled,
+                  onChanged: session.setVibrationEnabled,
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(strings('Done')),
               ),
             ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Done'),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
 
   Future<void> _join(String endpoint, String host) async {
     final form = GlobalKey<FormState>();
+    final strings = AppStrings(widget.session.language);
     var nickname = _nickname.text;
     var code = '';
     final accepted = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('Join $host'),
+        title: Text(strings.joinHost(host)),
         content: SingleChildScrollView(
           child: Form(
             key: form,
@@ -124,21 +156,22 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
               children: [
                 TextFormField(
                   initialValue: nickname,
-                  decoration: const InputDecoration(labelText: 'Nickname'),
+                  decoration: InputDecoration(labelText: strings('Nickname')),
                   maxLength: Lobby.maxNicknameLength,
                   onChanged: (value) => nickname = value,
                   validator: (value) => Lobby.validNickname(value ?? '')
                       ? null
-                      : 'Enter a nickname.',
+                      : strings('Enter a nickname.'),
                 ),
                 TextFormField(
-                  decoration: const InputDecoration(labelText: 'Lobby code'),
+                  decoration: InputDecoration(labelText: strings('Lobby code')),
                   keyboardType: TextInputType.number,
                   inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                   maxLength: 6,
                   onChanged: (value) => code = value,
-                  validator: (value) =>
-                      value?.length == 6 ? null : 'Enter the six-digit code.',
+                  validator: (value) => value?.length == 6
+                      ? null
+                      : strings('Enter the six-digit code.'),
                 ),
               ],
             ),
@@ -147,13 +180,13 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
+            child: Text(strings('Cancel')),
           ),
           FilledButton(
             onPressed: () {
               if (form.currentState!.validate()) Navigator.pop(context, true);
             },
-            child: const Text('Join'),
+            child: Text(strings('Join')),
           ),
         ],
       ),
@@ -170,6 +203,7 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
     return ListenableBuilder(
       listenable: session,
       builder: (context, _) {
+        final strings = AppStrings(session.language);
         final snapshot = session.snapshot;
         final game = session.game;
         final error = session.error;
@@ -182,8 +216,8 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
             actions: [
               IconButton(
                 icon: const Icon(Icons.settings_outlined),
-                tooltip: 'Bomb feedback settings',
-                onPressed: _showFeedbackSettings,
+                tooltip: strings('Settings'),
+                onPressed: _showSettings,
               ),
             ],
           ),
@@ -192,7 +226,7 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
               padding: const EdgeInsets.all(24),
               children: [
                 if (error != null)
-                  Text(error,
+                  Text(strings(error),
                       style: TextStyle(
                           color: Theme.of(context).colorScheme.error)),
                 if (session.busy)
@@ -200,62 +234,79 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
                 else if (session.screen == LobbyScreen.home) ...[
                   TextField(
                     controller: _nickname,
-                    decoration: const InputDecoration(labelText: 'Nickname'),
+                    decoration: InputDecoration(labelText: strings('Nickname')),
                     maxLength: Lobby.maxNicknameLength,
                   ),
                   FilledButton(
                     onPressed: () => session.host(_nickname.text),
-                    child: const Text('Create lobby'),
+                    child: Text(strings('Create lobby')),
                   ),
                   OutlinedButton(
                     onPressed: session.browse,
-                    child: const Text('Find nearby lobbies'),
+                    child: Text(strings('Find nearby lobbies')),
                   ),
                 ] else if (session.gameAbandoned) ...[
-                  const Text('Game ended without a winner.'),
+                  Text(strings('Game ended without a winner.')),
                   FilledButton(
                     onPressed: session.leave,
-                    child: const Text('Start a new lobby'),
+                    child: Text(strings('Start a new lobby')),
                   ),
                 ] else if (recovering || game != null) ...[
                   if (recovering)
-                    Text(session.handingOff
+                    Text(strings(session.handingOff
                         ? 'Waiting for the group to reconnect…'
-                        : 'Reconnecting to the Host…'),
+                        : 'Reconnecting to the Host…')),
                   if (game != null)
-                    _ClassicGameView(
+                    _GameView(
                         session: session, game: game, recovering: recovering),
                 ] else if (snapshot != null) ...[
                   if (code != null)
                     SelectableText(
-                      'Lobby code  $code',
+                      "${strings('Lobby code')}  $code",
                       style: Theme.of(context).textTheme.headlineSmall,
                     ),
                   const SizedBox(height: 16),
                   Text(
-                      'Players · ${snapshot.players.length}/${Lobby.capacity}'),
+                      "${strings('Players')} · ${snapshot.players.length}/${Lobby.capacity}"),
                   for (final (index, name) in snapshot.players.indexed)
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       title: Text(name),
-                      trailing: index == 0 ? const Text('Host') : null,
+                      trailing: index == 0 ? Text(strings('Host')) : null,
                     ),
+                  if (!snapshot.started && code != null) ...[
+                    Text(strings('Game mode')),
+                    DropdownButton<GameMode>(
+                      isExpanded: true,
+                      value: snapshot.mode,
+                      items: [
+                        for (final mode in GameMode.values)
+                          DropdownMenuItem(
+                            value: mode,
+                            child: Text(strings.mode(mode)),
+                          ),
+                      ],
+                      onChanged: (mode) => session.selectMode(mode!),
+                    ),
+                  ] else
+                    Text(
+                        "${strings('Game mode')} · ${strings.mode(snapshot.mode)}"),
                   if (snapshot.started)
-                    const Text('Waiting for the Host to start the round…')
+                    Text(strings('Waiting for the Host to start the round…'))
                   else if (code != null) ...[
                     if (!session.canStart)
-                      const Text('Three players are needed to start.'),
+                      Text(strings('Three players are needed to start.')),
                     FilledButton(
                       onPressed: session.canStart ? session.start : null,
-                      child: const Text('Start game'),
+                      child: Text(strings('Start game')),
                     ),
                   ],
                 ] else ...[
-                  Text(session.joining
+                  Text(strings(session.joining
                       ? 'Joining the lobby…'
                       : session.discovered.isEmpty
                           ? 'Looking for nearby lobbies…'
-                          : 'Nearby lobbies'),
+                          : 'Nearby lobbies')),
                   for (final lobby in session.discovered.entries)
                     ListTile(
                       title: Text(
@@ -271,11 +322,11 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
                     session.screen != LobbyScreen.home)
                   TextButton(
                     onPressed: session.leave,
-                    child: Text(game != null
+                    child: Text(strings(game != null
                         ? 'Leave game'
                         : snapshot == null
                             ? 'Back'
-                            : 'Leave lobby'),
+                            : 'Leave lobby')),
                   ),
               ],
             ),
@@ -286,8 +337,8 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
   }
 }
 
-class _ClassicGameView extends StatelessWidget {
-  const _ClassicGameView({
+class _GameView extends StatelessWidget {
+  const _GameView({
     required this.session,
     required this.game,
     required this.recovering,
@@ -299,42 +350,63 @@ class _ClassicGameView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final localHolds = game.holder == session.localPlayer;
-    final holder =
-        localHolds ? 'You have the bomb!' : '${game.holder} has the bomb!';
+    final strings = AppStrings(session.language);
+    final localHolds =
+        game.holder != null && game.holder == session.localPlayer;
+    final holder = localHolds
+        ? strings('You have the bomb!')
+        : strings.hasBomb(game.holder ?? '');
+    final question = session.question;
     final paused = game.paused && !recovering;
     final headline = paused
-        ? 'Waiting for ${game.unavailable.join(', ')} to return…'
+        ? strings.waitingFor(game.unavailable.join(', '))
         : switch (game.phase) {
             ClassicPhase.countdown => recovering
                 ? null
                 : session.countdown == 0
-                    ? 'Waiting for players…'
+                    ? strings('Waiting for players…')
                     : '${session.countdown}',
             ClassicPhase.holding => holder,
-            ClassicPhase.elimination => 'Round ${game.round} over',
-            ClassicPhase.winner => '${game.winner} wins!',
+            ClassicPhase.elimination => strings('Round {round} over')
+                .replaceFirst('{round}', '${game.round}'),
+            ClassicPhase.winner => strings.wins(game.winner!),
           };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (game.phase != ClassicPhase.elimination &&
             game.phase != ClassicPhase.winner)
-          Text('Round ${game.round}'),
-        if (session.gameHost != null) Text('Host · ${session.gameHost}'),
+          Text("${strings('Round')} ${game.round}"),
+        if (session.gameHost != null)
+          Text("${strings('Host')} · ${session.gameHost}"),
         if (headline != null)
           Text(headline, style: Theme.of(context).textTheme.headlineMedium),
         if (paused && game.phase == ClassicPhase.holding) Text(holder),
         for (final name in game.eliminated.reversed)
-          Text(game.forfeited.contains(name)
-              ? '$name forfeited.'
-              : '$name was eliminated.'),
+          Text(strings.eliminated(name,
+              forfeited: game.forfeited.contains(name))),
+        if (question != null) ...[
+          const SizedBox(height: 16),
+          Text(question.prompt, style: Theme.of(context).textTheme.titleLarge),
+          if (game.passUnlocked)
+            Text(strings('Correct!'))
+          else ...[
+            for (final (index, option) in question.options.indexed)
+              FilledButton(
+                onPressed:
+                    session.canAnswer ? () => session.answer(index) : null,
+                child: Text(option),
+              ),
+            if (session.answering) Text(strings('Checking answer…')),
+          ],
+        ],
         if (localHolds &&
+            game.passUnlocked &&
             !recovering &&
             !game.paused &&
             game.phase == ClassicPhase.holding) ...[
           const SizedBox(height: 16),
-          Text(session.passing ? 'Passing…' : 'Pass to'),
+          Text(strings(session.passing ? 'Passing…' : 'Pass to')),
           for (final name in session.activePlayers)
             if (name != session.localPlayer)
               FilledButton(

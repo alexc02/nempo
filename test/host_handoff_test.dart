@@ -1,14 +1,159 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hot_potato/lobby.dart';
 import 'package:hot_potato/lobby_session.dart';
+import 'package:hot_potato/main.dart';
+import 'package:hot_potato/questions.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'classic_game_test.dart' show ZeroRandom;
 
 void main() {
+  for (final unlocked in [false, true]) {
+    testWidgets(
+        unlocked
+            ? 'handoff preserves the confirmed answer that unlocked passing'
+            : 'handoff preserves the current unanswered question',
+        (tester) async {
+      final mesh = NearbyMesh(tester);
+      try {
+        await mesh.start(mode: GameMode.questionChallenge);
+        final holder = mesh['Cy'];
+        mesh['Ari'].answer(1); // Mars.
+        await tester.pump();
+        mesh['Ari'].pass('Cy');
+        await tester.pump();
+
+        expect(holder.canPassTo('Dee'), isFalse);
+        if (unlocked) {
+          holder.answer(2); // Seven.
+          await tester.pump();
+          expect(holder.canPassTo('Dee'), isTrue);
+        } else {
+          holder.answer(0); // Five, a wrong answer.
+          await tester.pump();
+          expect(holder.question!.prompt, 'What is the capital of Italy?');
+        }
+        final question = holder.question!.prompt;
+        mesh.offline('Ari');
+        await tester.pump(const Duration(seconds: 1));
+        expect(holder.gameHost, 'Bea');
+        expect(holder.question!.prompt, question);
+        mesh.online('Ari');
+        await tester.pump(const Duration(seconds: 1));
+        expect(holder.canPassTo('Dee'), unlocked);
+
+        if (!unlocked) {
+          holder.answer(0); // Rome.
+          await tester.pump();
+        }
+        holder.pass('Dee');
+        await tester.pump();
+        expect(holder.game!.holder, 'Dee');
+      } finally {
+        await mesh.close();
+      }
+    });
+  }
+
+  testWidgets('players choose their own language and answer with one tap',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final preferences = await SharedPreferences.getInstance();
+    final mesh = NearbyMesh(tester, guestPreferences: preferences);
+    final host = mesh['Ari'];
+    final guest = mesh['Bea'];
+    Future<void> showLobby(LobbySession session) => tester.pumpWidget(
+          MaterialApp(
+              home: LobbyPage(key: ObjectKey(session), session: session)),
+        );
+    try {
+      await mesh.joinLobby();
+      await showLobby(host);
+      await tester.tap(find.byType(DropdownButton<GameMode>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Question Challenge').last);
+      await tester.pumpAndSettle();
+
+      await showLobby(guest);
+      expect(find.text('Game mode · Question Challenge'), findsOneWidget);
+      expect(find.byType(DropdownButton<GameMode>), findsNothing);
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(DropdownButton<PlayerLanguage>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Română').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Gata'));
+      await tester.pumpAndSettle();
+      expect(find.text('Mod de joc · Provocare cu întrebări'), findsOneWidget);
+      final reopened = LobbySession(preferences: preferences);
+      expect(reopened.language, PlayerLanguage.romanian);
+      reopened.dispose();
+      expect(host.language, PlayerLanguage.english);
+
+      host.start();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      expect(host.question!.prompt, 'Which planet is known as the Red Planet?');
+      host.pass('Bea');
+      await tester.pump();
+      expect(host.game!.holder, 'Ari');
+      host.answer(1);
+      await tester.pump();
+      host.pass('Bea');
+      await tester.pump();
+
+      expect(find.text('Ai bomba!'), findsOneWidget);
+      expect(find.text('Câte zile are o săptămână?'), findsOneWidget);
+      expect(find.byType(FilledButton), findsNWidgets(4));
+      expect(find.text('Pasează către'), findsNothing);
+      await tester.tap(find.widgetWithText(FilledButton, 'Cinci'));
+      await tester.pump();
+      expect(find.text('Care este capitala Italiei?'), findsOneWidget);
+      expect(find.text('Pasează către'), findsNothing);
+      await tester.tap(find.widgetWithText(FilledButton, 'Roma'));
+      await tester.pump();
+      expect(find.text('Pasează către'), findsOneWidget);
+      expect(guest.canPassTo('Ari'), isFalse);
+      expect(guest.canPassTo('Cy'), isTrue);
+      await tester.pump(const Duration(seconds: 1));
+      expect(guest.canPassTo('Ari'), isTrue);
+      await tester.tap(find.widgetWithText(FilledButton, 'Cy'));
+      await tester.pump();
+      expect(
+          mesh['Cy'].question!.prompt, 'How many sides does a triangle have?');
+      expect(mesh['Cy'].canPassTo('Dee'), isFalse);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await mesh.close();
+    }
+  });
+
+  testWidgets('a wrong answer leaves the original bomb deadline in place',
+      (tester) async {
+    final mesh = NearbyMesh(tester);
+    try {
+      await mesh.start(mode: GameMode.questionChallenge);
+      final host = mesh['Ari'];
+      await tester.pump(const Duration(seconds: 4));
+      host.answer(0); // Venus, a wrong answer.
+      await tester.pump();
+      expect(host.question!.prompt, 'How many days are in a week?');
+      expect(host.canPassTo('Bea'), isFalse);
+      await tester.pump(const Duration(milliseconds: 10999));
+      expect(host.game!.eliminated, isEmpty);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(host.game!.eliminated, ['Ari']);
+    } finally {
+      await mesh.close();
+    }
+  });
+
   for (final majorityRecorded in [true, false]) {
     testWidgets(
         majorityRecorded
@@ -230,7 +375,8 @@ void main() {
 class NearbyMesh {
   NearbyMesh(this.tester,
       {this.players = const ['Ari', 'Bea', 'Cy', 'Dee'],
-      this.hostPreferences}) {
+      this.hostPreferences,
+      this.guestPreferences}) {
     started = tester.binding.clock.now();
     for (final player in players) {
       final channel = MethodChannel('nearby_cross/$player');
@@ -284,6 +430,7 @@ class NearbyMesh {
   final WidgetTester tester;
   final List<String> players;
   final SharedPreferences? hostPreferences;
+  final SharedPreferences? guestPreferences;
   late final DateTime started;
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -300,7 +447,11 @@ class NearbyMesh {
         nearbyChannel: MethodChannel('nearby_cross/$player'),
         gameRandom: ZeroRandom(),
         gameTime: () => tester.binding.clock.now().difference(started),
-        preferences: player == 'Ari' ? hostPreferences : null,
+        preferences: switch (player) {
+          'Ari' => hostPreferences,
+          'Bea' => guestPreferences,
+          _ => null,
+        },
       );
 
   void restartFormerHost() {
@@ -363,13 +514,22 @@ class NearbyMesh {
     }
   }
 
-  Future<void> start() async {
+  Future<void> joinLobby() async {
     await this['Ari'].host('Ari');
     for (final guest in players.skip(1)) {
       await this[guest].browse();
       await tester.pump();
       await this[guest].join('Ari', guest, this['Ari'].code!);
       await tester.pump();
+    }
+  }
+
+  Future<void> start({GameMode mode = GameMode.classic}) async {
+    await joinLobby();
+    this['Ari'].selectMode(mode);
+    await tester.pump();
+    for (final session in sessions.values) {
+      expect(session.snapshot!.mode, mode);
     }
     this['Ari'].start();
     await tester.pump();

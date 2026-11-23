@@ -343,7 +343,7 @@ extension on LobbySession {
     _recordedFrame = null;
     _recordWitnesses.clear();
     _clockFrame = null;
-    _passRequest = null;
+    _holderRequest = null;
     _guestBombDeadline = null;
     _checkpoint = frame.checkpoint;
     _game?.dispose();

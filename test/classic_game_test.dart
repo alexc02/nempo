@@ -68,7 +68,7 @@ void main() {
       expect(haptics.length, greaterThan(1));
       expect(haptics, everyElement('HapticFeedbackType.mediumImpact'));
 
-      await tester.tap(find.byTooltip('Bomb feedback settings'));
+      await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Vibration'));
       await tester.pumpAndSettle();

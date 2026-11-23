@@ -7,12 +7,18 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_localizations:
+    sdk: flutter
   audioplayers: ^6.1.0
   device_info_plus: ^10.1.2
   nearby_cross: 1.0.2
   permission_handler: ^11.3.1
   shared_preferences: ^2.3.0
   wakelock_plus: ^1.2.8
+dependency_overrides:
+  # nearby_cross declares intl ^0.19.0 but does not use it in its Dart code.
+  # Match the intl version required by Flutter localization.
+  intl: 0.20.3
 dev_dependencies:
   flutter_test:
     sdk: flutter

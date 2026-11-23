@@ -10,6 +10,7 @@ import 'classic_game.dart';
 import 'classic_handoff.dart';
 import 'lobby.dart';
 import 'nearby_lobby.dart';
+import 'questions.dart';
 
 part 'lobby_handoff.dart';
 
@@ -60,6 +61,7 @@ class LobbySession extends ChangeNotifier {
   static const _savedGuestKey = 'classicGuest';
   static const _soundKey = 'bombSound';
   static const _vibrationKey = 'bombVibration';
+  static const _languageKey = 'playerLanguage';
   late final NearbyLobby _nearby;
   final SharedPreferences? _preferences;
   final _discovered = <String, ({String name, String lobbyId})>{};
@@ -78,6 +80,9 @@ class LobbySession extends ChangeNotifier {
   late final Duration Function() _gameTime;
   late bool _soundEnabled = _preferences?.getBool(_soundKey) ?? true;
   late bool _vibrationEnabled = _preferences?.getBool(_vibrationKey) ?? true;
+  late PlayerLanguage _language = PlayerLanguage.values
+          .asNameMap()[_preferences?.getString(_languageKey)] ??
+      PlayerLanguage.english;
   ClassicGame? _game;
   ClassicState? get _confirmedGame => _confirmedFrame?.state;
   Duration? _guestBombDeadline;
@@ -90,7 +95,7 @@ class LobbySession extends ChangeNotifier {
   Duration _countdownRemaining = Duration.zero;
   Duration? _countdownDeadline;
   int _countdown = 0;
-  _PassRequest? _passRequest;
+  _HolderRequest? _holderRequest;
   int _requestId = 0;
   String? _localPlayer;
   _GuestIdentity? _guestIdentity;
@@ -152,7 +157,23 @@ class LobbySession extends ChangeNotifier {
   bool get gameAbandoned => _gameAbandoned;
   void _changed() => notifyListeners();
   int get countdown => _countdown;
-  bool get passing => _passRequest != null;
+  bool get passing => _holderRequest is _PassRequest;
+  bool get answering => _holderRequest is _AnswerRequest;
+  PlayerLanguage get language => _language;
+
+  QuestionText? get question {
+    final state = game;
+    if (state == null || state.holder == null || state.holder != localPlayer) {
+      return null;
+    }
+    final challenge = state.challenge;
+    if (challenge == null) return null;
+    return questions[challenge.questionId].inLanguage(language);
+  }
+
+  bool get canAnswer =>
+      _localHoldingState?.challenge?.answered == false &&
+      _holderRequest == null;
   bool get reconnecting => _reconnecting != null;
   bool get soundEnabled => _soundEnabled;
   bool get vibrationEnabled => _vibrationEnabled;
@@ -182,6 +203,13 @@ class LobbySession extends ChangeNotifier {
     return remaining < Duration.zero ? Duration.zero : remaining;
   }
 
+  void setLanguage(PlayerLanguage language) {
+    if (_language == language) return;
+    _language = language;
+    unawaited(_preferences?.setString(_languageKey, language.name));
+    notifyListeners();
+  }
+
   void setSoundEnabled(bool enabled) {
     _soundEnabled = enabled;
     unawaited(_preferences?.setBool(_soundKey, enabled));
@@ -206,7 +234,8 @@ class LobbySession extends ChangeNotifier {
     final state = _localHoldingState;
     final active = activePlayers;
     return state != null &&
-        !passing &&
+        state.passUnlocked &&
+        _holderRequest == null &&
         recipient != _localPlayer &&
         active.contains(recipient) &&
         !(state.delayedRecipient(active.length) == recipient &&
@@ -530,7 +559,7 @@ class LobbySession extends ChangeNotifier {
   }
 
   void _beginReconnect() {
-    _passRequest = null;
+    _holderRequest = null;
     _presencePending = false;
     _reconnecting = Timer(
       ClassicGame.reconnectWindow,
@@ -710,6 +739,10 @@ class LobbySession extends ChangeNotifier {
     _game!.setAvailable(player, available);
   }
 
+  void selectMode(GameMode mode) {
+    if (_lobby?.selectMode(mode) ?? false) _publishRoster();
+  }
+
   void start() {
     final lobby = _lobby;
     if (lobby == null || !lobby.start()) return;
@@ -733,6 +766,7 @@ class LobbySession extends ChangeNotifier {
   ClassicGame _newClassicGame() => ClassicGame(
         roster: snapshot!.players,
         host: _localPlayer,
+        mode: snapshot!.mode,
         random: _gameRandom,
         now: _gameTime,
         publish: _publishGame,
@@ -745,15 +779,22 @@ class LobbySession extends ChangeNotifier {
 
   void pass(String recipient) {
     if (!canPassTo(recipient)) return;
-    final revision = _confirmedGame!.revision;
-    final request = _PassRequest(++_requestId, revision, recipient);
-    _passRequest = request;
+    _submit(_PassRequest(++_requestId, _confirmedGame!.revision, recipient));
+  }
+
+  void answer(int option) {
+    if (!canAnswer || option < 0 || option >= question!.options.length) return;
+    _submit(_AnswerRequest(++_requestId, _confirmedGame!.revision, option));
+  }
+
+  void _submit(_HolderRequest request) {
+    _holderRequest = request;
     final host = _hostEndpoint;
     if (host != null) {
       unawaited(_sendGame(host, request.toJson()));
       _retryGame();
-    } else if (!_game!.pass(_localPlayer!, recipient, revision)) {
-      _passRequest = null;
+    } else if (!request.apply(_game!, _localPlayer!)) {
+      _holderRequest = null;
     }
     notifyListeners();
   }
@@ -788,7 +829,8 @@ class LobbySession extends ChangeNotifier {
           _startBombWhenReady();
         }
       case 'gamePass':
-        final request = _PassRequest.fromJson(message);
+      case 'gameAnswer':
+        final request = _HolderRequest.fromJson(message);
         final state = _confirmedGame;
         if (game == null ||
             player == null ||
@@ -799,9 +841,9 @@ class LobbySession extends ChangeNotifier {
         if (request.revision < state.revision) {
           // A retry may cross the confirmation. Bring the sender up to date.
           unawaited(_sendGame(endpoint, _confirmedFrame!.toJson('gameState')));
-        } else if (!game.pass(player, request.recipient, request.revision)) {
+        } else if (!request.apply(game, player)) {
           unawaited(_sendGame(endpoint, {
-            'type': 'gamePassRejected',
+            'type': request.rejectionType,
             'requestId': request.id,
           }));
         }
@@ -821,9 +863,12 @@ class LobbySession extends ChangeNotifier {
       if (message['sequence'] == _presenceSequence) _presencePending = false;
       return;
     }
-    if (type == 'gamePassRejected') {
-      if (_passRequest != null && _passRequest!.id == message['requestId']) {
-        _passRequest = null;
+    if (type == 'gamePassRejected' || type == 'gameAnswerRejected') {
+      final request = _holderRequest;
+      if (request != null &&
+          request.rejectionType == type &&
+          request.id == message['requestId']) {
+        _holderRequest = null;
         notifyListeners();
       }
       return;
@@ -940,7 +985,7 @@ class LobbySession extends ChangeNotifier {
       _countdown = 0;
       _countdownRemaining = Duration.zero;
     }
-    _passRequest = null;
+    _holderRequest = null;
     _updatePassBack(previous, state);
     notifyListeners();
   }
@@ -1023,7 +1068,7 @@ class LobbySession extends ChangeNotifier {
   void _retryGame() {
     _gameRetry ??= Timer.periodic(const Duration(milliseconds: 250), (timer) {
       final record = _game?.pending;
-      final request = _passRequest;
+      final request = _holderRequest;
       final host = _hostEndpoint;
       if (_unconfirmedGame.isEmpty &&
           record == null &&
@@ -1068,7 +1113,7 @@ class LobbySession extends ChangeNotifier {
     _countdownDeadline = null;
     _countdownRemaining = Duration.zero;
     _countdown = 0;
-    _passRequest = null;
+    _holderRequest = null;
     _clearReconnect();
     _presencePending = false;
     _guestPresenceSequences.clear();
@@ -1188,25 +1233,65 @@ class _GuestIdentity {
   final String token;
 }
 
-class _PassRequest {
-  const _PassRequest(this.id, this.revision, this.recipient);
+sealed class _HolderRequest {
+  const _HolderRequest(this.id, this.revision);
 
   final int id;
   final int revision;
-  final String recipient;
+
+  String get type;
+  String get rejectionType => '${type}Rejected';
 
   Map<String, Object> toJson() => {
-        'type': 'gamePass',
+        'type': type,
         'requestId': id,
         'revision': revision,
-        'recipient': recipient,
       };
 
-  static _PassRequest? fromJson(Map<String, dynamic> message) {
+  bool apply(ClassicGame game, String player);
+
+  static _HolderRequest? fromJson(Map<String, dynamic> message) {
     final id = message['requestId'];
     final revision = message['revision'];
-    final recipient = message['recipient'];
-    if (id is! int || revision is! int || recipient is! String) return null;
-    return _PassRequest(id, revision, recipient);
+    if (id is! int || revision is! int) return null;
+    return switch (message) {
+      {'type': 'gamePass', 'recipient': final String name} =>
+        _PassRequest(id, revision, name),
+      {'type': 'gameAnswer', 'option': final int option} =>
+        _AnswerRequest(id, revision, option),
+      _ => null,
+    };
   }
+}
+
+class _PassRequest extends _HolderRequest {
+  const _PassRequest(super.id, super.revision, this.recipient);
+
+  final String recipient;
+
+  @override
+  String get type => 'gamePass';
+
+  @override
+  Map<String, Object> toJson() => {...super.toJson(), 'recipient': recipient};
+
+  @override
+  bool apply(ClassicGame game, String player) =>
+      game.pass(player, recipient, revision);
+}
+
+class _AnswerRequest extends _HolderRequest {
+  const _AnswerRequest(super.id, super.revision, this.option);
+
+  final int option;
+
+  @override
+  String get type => 'gameAnswer';
+
+  @override
+  Map<String, Object> toJson() => {...super.toJson(), 'option': option};
+
+  @override
+  bool apply(ClassicGame game, String player) =>
+      game.answer(player, option, revision);
 }
