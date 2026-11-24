@@ -49,6 +49,35 @@ def prepare_plugin():
         r'\s+package="com\.example\.nearby_cross"', "", manifest.read_text(), count=1
     ))
 
+    android = plugin / "android/src/main/kotlin/com/example/nearby_cross"
+    advertiser = android / "Advertiser.kt"
+    code = advertiser.read_text()
+    signature = "fun startAdvertising(context: Context, complete: (Exception?) -> Unit)"
+    if signature not in code:
+        code = code.replace("fun startAdvertising(context: Context)", signature, 1)
+        code = code.replace(".addOnSuccessListener {", ".addOnSuccessListener {\n                complete(null)", 1)
+        code = code.replace(".addOnFailureListener { e ->", ".addOnFailureListener { e ->\n                complete(e)", 1)
+        if signature not in code or "complete(null)" not in code or "complete(e)" not in code:
+            raise SystemExit("Unexpected nearby_cross Android advertiser implementation.")
+        advertiser.write_text(code)
+    bridge = android / "NearbyCrossPlugin.kt"
+    code = bridge.read_text()
+    start = """                this.advertiser?.startAdvertising(context)
+                result.success(null)
+"""
+    report = """                this.advertiser?.startAdvertising(context) { error ->
+                    if (error == null) {
+                        result.success(null)
+                    } else {
+                        result.error("advertising_error", error.message, null)
+                    }
+                }
+"""
+    if report not in code:
+        if start not in code:
+            raise SystemExit("Unexpected nearby_cross Android startAdvertising implementation.")
+        bridge.write_text(code.replace(start, report, 1))
+
     swift = plugin / "ios/Classes/NearbyCrossPlugin.swift"
     code = swift.read_text()
     for name, method in (("discoverer", "stopDiscovering"), ("advertiser", "stopAdvertising")):
@@ -58,6 +87,47 @@ def prepare_plugin():
             if stop not in code:
                 raise SystemExit(f"Unexpected nearby_cross implementation of {method}.")
             code = code.replace(stop, reset, 1)
+    start = """            advertiser?.startAdvertising()
+            result(nil)
+"""
+    replace = """            if args["replaceAdvertisement"] as? Bool == true,
+               let advertiser = advertiser {
+                advertiser.replaceAdvertisement(using: userName.data) { error in
+                    DispatchQueue.main.async {
+                        if let error = error {
+                            result(FlutterError(code: "advertising_error",
+                                                message: error.localizedDescription,
+                                                details: nil))
+                        } else {
+                            result(nil)
+                        }
+                    }
+                }
+                return
+            }
+""" + start
+    if replace not in code:
+        if start not in code:
+            raise SystemExit("Unexpected nearby_cross implementation of startAdvertising.")
+        code = code.replace(start, replace, 1)
+    advertiser = swift.with_name("NCAdvertiser.swift")
+    advertiser_code = advertiser.read_text()
+    replace_method = """     func replaceAdvertisement(using name: Data, completion: @escaping (Error?) -> Void) {
+         advertiser.stopAdvertising { error in
+             if let error = error {
+                 completion(error)
+             } else {
+                 self.advertiser.startAdvertising(using: name, completionHandler: completion)
+             }
+         }
+     }
+
+"""
+    if replace_method not in advertiser_code:
+        stop_method = "     func stopAdvertising() {"
+        if stop_method not in advertiser_code:
+            raise SystemExit("Unexpected nearby_cross advertiser implementation.")
+        advertiser.write_text(advertiser_code.replace(stop_method, replace_method + stop_method, 1))
     send = """            if (discoverer != nil) {
                 var _ = discoverer?.sendData(data: Data(data.data), to: endpointId)
             } else if (advertiser != nil) {

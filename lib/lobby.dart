@@ -4,11 +4,14 @@ enum GameMode { classic, questionChallenge }
 
 class LobbySnapshot {
   LobbySnapshot(this.revision, Iterable<String> players, this.started,
-      {this.mode = GameMode.classic})
-      : players = List.unmodifiable(players);
+      {this.mode = GameMode.classic, String? host})
+      : players = List.unmodifiable(players) {
+    this.host = host ?? this.players.first;
+  }
 
   final int revision;
   final List<String> players;
+  late final String host;
   final bool started;
   final GameMode mode;
 
@@ -16,6 +19,7 @@ class LobbySnapshot {
         'type': 'roster',
         'revision': revision,
         'players': players,
+        if (host != players.first) 'host': host,
         'started': started,
         'mode': mode.name,
       };
@@ -36,7 +40,10 @@ class LobbySnapshot {
         (started && players.length < Lobby.minimumPlayers)) {
       return null;
     }
-    return LobbySnapshot(revision, players.cast<String>(), started, mode: mode);
+    final host = value['host'] ?? players.first;
+    if (host is! String || !players.contains(host)) return null;
+    return LobbySnapshot(revision, players.cast<String>(), started,
+        mode: mode, host: host);
   }
 }
 
@@ -49,10 +56,14 @@ class Lobby {
   }
 
   Lobby.takeOver(
-      this.host, LobbySnapshot snapshot, Map<String, String> endpoints)
-      : code = '' {
+      this.host, LobbySnapshot snapshot, Map<String, String> endpoints,
+      {required this.code}) {
     _revision = snapshot.revision;
     _started = true;
+    _mode = snapshot.mode;
+    _players
+      ..clear()
+      ..addAll(snapshot.players);
     for (final (index, player) in snapshot.players.indexed) {
       if (player != host)
         _guests[endpoints[player] ?? '!absent-$index'] = player;
@@ -70,6 +81,7 @@ class Lobby {
   final String host;
   final String code;
   final Map<String, String> _guests = {};
+  late final List<String> _players = [host];
   int _revision = 0;
   bool _started = false;
   GameMode _mode = GameMode.classic;
@@ -77,8 +89,7 @@ class Lobby {
 
   LobbySnapshot get snapshot =>
       _startedSnapshot ??
-      LobbySnapshot(_revision, [host, ..._guests.values], _started,
-          mode: _mode);
+      LobbySnapshot(_revision, _players, _started, mode: _mode, host: host);
 
   Iterable<String> get guests => _guests.keys;
   String? guestName(String endpoint) => _guests[endpoint];
@@ -114,12 +125,16 @@ class Lobby {
       return 'That nickname is taken.';
     }
     _guests[endpoint] = name;
+    _players.add(name);
     _revision++;
     return null;
   }
 
   bool leave(String endpoint) {
-    if (_started || _guests.remove(endpoint) == null) return false;
+    if (_started) return false;
+    final player = _guests.remove(endpoint);
+    if (player == null) return false;
+    _players.remove(player);
     _revision++;
     return true;
   }
@@ -129,6 +144,17 @@ class Lobby {
     _mode = mode;
     _revision++;
     return true;
+  }
+
+  void reopen(Set<String> connected) {
+    _guests.removeWhere((endpoint, player) {
+      if (connected.contains(endpoint)) return false;
+      _players.remove(player);
+      return true;
+    });
+    _startedSnapshot = null;
+    _started = false;
+    _revision++;
   }
 
   bool start() {

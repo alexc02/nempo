@@ -13,6 +13,114 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'classic_game_test.dart' show ZeroRandom;
 
 void main() {
+  testWidgets('the winner is announced before players return to the same lobby',
+      (tester) async {
+    final mesh = NearbyMesh(tester);
+    final host = mesh['Ari'];
+    try {
+      await mesh.joinLobby(guestCount: 2);
+      final code = host.code;
+      await tester.pumpWidget(MaterialApp(home: LobbyPage(session: host)));
+      await tester.tap(find.text('Start game'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 15));
+
+      expect(find.text('Cy wins!'), findsOneWidget);
+      expect(mesh['Bea'].game!.winner, 'Cy');
+      await tester.pump(const Duration(seconds: 3));
+
+      expect(find.text('Start game'), findsOneWidget);
+      expect(host.code, code);
+      expect(mesh['Bea'].snapshot!.players, ['Ari', 'Bea', 'Cy']);
+      expect(mesh['Bea'].game, isNull);
+
+      final friend = mesh['Dee'];
+      await friend.browse();
+      await tester.pump();
+      await friend.join('Ari', 'Dee', code!);
+      await tester.pump();
+      expect(friend.snapshot!.players, ['Ari', 'Bea', 'Cy', 'Dee']);
+      await tester.tap(find.text('Start game'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      expect(friend.activePlayers, ['Ari', 'Bea', 'Cy', 'Dee']);
+      expect(mesh['Bea'].game!.eliminated, isEmpty);
+      expect(host.game!.round, 1);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await mesh.close();
+    }
+  });
+
+  testWidgets('the successor hosts a rematch in a different mode',
+      (tester) async {
+    final mesh =
+        NearbyMesh(tester, players: ['Ari', 'Bea', 'Cy', 'Dee', 'Eli']);
+    final successor = mesh['Bea'];
+    Map<String, dynamic>? previousWinner;
+    try {
+      await mesh.joinLobby(guestCount: 3);
+      final code = mesh['Ari'].code!;
+      mesh['Ari'].start();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+
+      mesh.offline('Ari');
+      await tester.pump(const Duration(seconds: 1));
+      expect(successor.gameHost, 'Bea');
+      await tester.pump(const Duration(seconds: 10));
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump(const Duration(seconds: 3));
+      mesh.drop = (from, to, message) {
+        if (from == 'Bea' &&
+            to == 'Cy' &&
+            message['type'] == 'gameState' &&
+            message['phase'] == 'winner') {
+          previousWinner = message;
+        }
+        return false;
+      };
+      await tester.pump(const Duration(seconds: 15));
+      expect(successor.game!.winner, 'Dee');
+      expect(mesh['Cy'].game!.eliminated, ['Ari', 'Bea', 'Cy']);
+      await tester.pump(const Duration(seconds: 3));
+
+      expect(successor.code, code);
+      expect(successor.snapshot!.players, ['Bea', 'Cy', 'Dee']);
+      final friend = mesh['Eli'];
+      await friend.browse();
+      await tester.pump();
+      expect(friend.discovered, containsPair('Bea', 'Bea'));
+      await friend.join('Bea', 'Eli', code);
+      await tester.pump();
+      successor.selectMode(GameMode.questionChallenge);
+      await tester.pump();
+      expect(friend.snapshot!.mode, GameMode.questionChallenge);
+      expect(mesh['Cy'].snapshot!.mode, GameMode.questionChallenge);
+      successor.start();
+      await tester.pump();
+
+      mesh._event('Cy', 'payloadReceived', 'Bea',
+          message:
+              Uint8List.fromList(utf8.encode(jsonEncode(previousWinner!))));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      expect(mesh['Cy'].gameHost, 'Bea');
+      expect(mesh['Cy'].game!.winner, isNull);
+      expect(friend.activePlayers, ['Bea', 'Cy', 'Dee', 'Eli']);
+      expect(successor.game!.holder, 'Bea');
+      expect(successor.question, isNotNull);
+    } finally {
+      await mesh.close();
+    }
+  });
+
   for (final unlocked in [false, true]) {
     testWidgets(
         unlocked
@@ -526,9 +634,9 @@ class NearbyMesh {
     }
   }
 
-  Future<void> joinLobby() async {
+  Future<void> joinLobby({int guestCount = Lobby.capacity - 1}) async {
     await this['Ari'].host('Ari');
-    for (final guest in players.skip(1)) {
+    for (final guest in players.skip(1).take(guestCount)) {
       await this[guest].browse();
       await tester.pump();
       await this[guest].join('Ari', guest, this['Ari'].code!);

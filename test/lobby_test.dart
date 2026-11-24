@@ -2,6 +2,22 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hot_potato/lobby.dart';
 
 void main() {
+  test('a successor keeps lobby join order when reopening the lobby', () {
+    final lobby = Lobby.takeOver(
+      'Bea',
+      LobbySnapshot(3, ['Ari', 'Bea', 'Cy', 'Dee'], true),
+      {'Ari': 'a', 'Cy': 'c', 'Dee': 'd'},
+      code: '123456',
+    );
+
+    lobby.reopen({'a', 'c'});
+    expect(lobby.join('e', '123456', 'Eli'), isNull);
+    expect(lobby.start(), isTrue);
+    final snapshot = LobbySnapshot.fromJson(lobby.snapshot.toJson())!;
+    expect(snapshot.host, 'Bea');
+    expect(snapshot.players, ['Ari', 'Bea', 'Cy', 'Eli']);
+  });
+
   late Lobby lobby;
 
   setUp(() => lobby = Lobby.create('Ari', code: '012345'));

@@ -3,8 +3,13 @@ part of 'lobby_session.dart';
 extension on LobbySession {
   Map<String, Object> _rosterMessage() => {
         ..._lobby!.snapshot.toJson(),
+        if (_gameEpoch != 0) 'gameEpoch': _gameEpoch,
         if (_lobby!.snapshot.started)
-          'group': {'id': _lobbyId!, 'tokens': _peerTokens},
+          'group': {
+            'id': _lobbyId!,
+            'code': _lobby!.code,
+            'tokens': _peerTokens,
+          },
       };
 
   void _acceptGroup(Object? value, LobbySnapshot roster) {
@@ -19,10 +24,17 @@ extension on LobbySession {
       return;
     }
     _lobbyId = value['id'] as String;
-    _leader ??= roster.players.first;
+    final code = value['code'];
+    if (code is String && RegExp(r'^\d{6}$').hasMatch(code)) {
+      _lobbyCode = code;
+    }
+    _leader ??= roster.host;
     _peerTokens.addAll(tokens.cast<String, String>());
     _peerEndpoints[_leader!] = _hostEndpoint!;
     _startGroup();
+    for (final endpoint in _connections) {
+      if (endpoint != _hostEndpoint) _sendPeerHello(endpoint);
+    }
   }
 
   void _startGroup() {
@@ -30,13 +42,10 @@ extension on LobbySession {
     _lastQuorumHeard = _lastHostHeard;
     _groupTicker ??=
         Timer.periodic(const Duration(milliseconds: 250), (_) => _tickGroup());
-    if (screen == LobbyScreen.browsing && !_meshAdvertising) {
-      _meshAdvertising = true;
-      unawaited(_nearby
-          .advertise(_localPlayer!, _lobbyId!, peer: true)
-          .catchError((Object _) {
-        _meshAdvertising = false;
-      }));
+    if (screen == LobbyScreen.browsing &&
+        _advertisement == _Advertisement.none &&
+        _lobbyAdvertisement == null) {
+      _updateAdvertisement(_Advertisement.peer);
     }
     if (screen == LobbyScreen.hosting && !_meshDiscovering) {
       _meshDiscovering = true;
@@ -57,12 +66,10 @@ extension on LobbySession {
       _findReconnectHost();
       return;
     }
-    if (lobbyId != _lobbyId ||
-        player == _localPlayer ||
-        !_peerTokens.containsKey(player)) return;
+    if (lobbyId != _lobbyId || player == _localPlayer) return;
     _peerAdvertisements[endpoint] = player;
     _peerAttempts.remove(endpoint);
-    _connectGamePeers();
+    if (_peerTokens.isNotEmpty) _connectGamePeers();
   }
 
   void _connectGamePeers() {
@@ -70,7 +77,8 @@ extension on LobbySession {
     final players = snapshot!.players;
     final now = _gameTime();
     for (final entry in _peerAdvertisements.entries) {
-      if (_peerEndpoints.containsKey(entry.value) ||
+      if (!_peerTokens.containsKey(entry.value) ||
+          _peerEndpoints.containsKey(entry.value) ||
           _connections.contains(entry.key)) continue;
       // The earlier player dials to avoid two simultaneous mesh connections.
       // The original Host already has links to the guests and uses its
@@ -145,7 +153,9 @@ extension on LobbySession {
   int get _majority => _members.length ~/ 2 + 1;
 
   void _checkHostMajority() {
-    if (_game == null || _confirmedFrame == null) return;
+    if (_game == null ||
+        _confirmedFrame == null ||
+        _confirmedGame?.phase == ClassicPhase.winner) return;
     final present = _members.where((player) =>
         player == _localPlayer || _peerEndpoints.containsKey(player));
     if (present.length < _majority) _beginHandoff();
@@ -254,6 +264,8 @@ extension on LobbySession {
         _absentSince.putIfAbsent(player, () => now);
       }
     }
+    _lobbyReturn?.cancel();
+    _lobbyReturn = null;
     _game?.dispose();
     _game = null;
     _gameRetry?.cancel();
@@ -350,7 +362,8 @@ extension on LobbySession {
     _game = null;
     _clearReconnect();
     if (player == _localPlayer) {
-      _lobby = Lobby.takeOver(player, roster, _peerEndpoints);
+      _lobby = Lobby.takeOver(player, roster, _peerEndpoints,
+          code: _lobbyCode ?? Lobby.create(player).code);
       _reconnectPlayers
         ..clear()
         ..addEntries(_peerTokens.entries.map((e) => MapEntry(e.value, e.key)));
@@ -375,6 +388,9 @@ extension on LobbySession {
       _startBombWhenReady();
     } else {
       _lobby = null;
+      if (_advertisement == _Advertisement.host) {
+        _updateAdvertisement(_Advertisement.peer);
+      }
       _remoteSnapshot = roster;
       _showConfirmedGame(frame, countdownRemaining: frame.remaining);
       if (_hostEndpoint != null) _sendPeerHello(_hostEndpoint!);
@@ -392,7 +408,9 @@ extension on LobbySession {
         type != 'gameClock' &&
         type != 'gameClockAck' &&
         type != 'gameClockConfirmed') return false;
-    if (_peerTokens.isEmpty || !_connections.contains(endpoint)) return true;
+    if ((message['gameEpoch'] ?? 0) != _gameEpoch ||
+        _peerTokens.isEmpty ||
+        !_connections.contains(endpoint)) return true;
     if (type == 'groupHello') {
       final player = message['player'];
       final token = message['token'];
@@ -501,6 +519,7 @@ extension on LobbySession {
           ...confirmed,
           'type': 'gameState',
           'hostTerm': term,
+          'gameEpoch': _gameEpoch,
         });
       }
       if (frame.state.revision == _confirmedGame?.revision &&
@@ -529,22 +548,22 @@ extension on LobbySession {
     return value.cast<String>();
   }
 
-  void _clearGroup() {
+  void _clearGroup({required bool keepLobby}) {
     _groupTicker?.cancel();
     _groupTicker = null;
     _handoffTimeout?.cancel();
     _handoffTimeout = null;
     _leader = null;
-    _lobbyId = null;
     _hostTerm = 0;
     _peerTokens.clear();
     _peerEndpoints.clear();
-    _peerAdvertisements.clear();
     _peerAttempts.clear();
     _absentSince.clear();
     _suspendedPeers.clear();
-    _meshAdvertising = false;
-    _meshDiscovering = false;
+    if (!keepLobby) {
+      _peerAdvertisements.clear();
+      _meshDiscovering = false;
+    }
     _handoffStarted = null;
     _handoff = null;
     _grantedCandidate = null;

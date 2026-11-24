@@ -90,13 +90,15 @@ class NearbyLobby {
   }
 
   Future<void> advertise(String host, String lobbyId,
-      {bool peer = false}) async {
-    if (!peer) await _requestPermissions();
+      {bool peer = false, bool replace = false}) async {
+    if (!peer && !replace) await _requestPermissions();
+    if (replace && !Platform.isIOS) await stopAdvertising();
     final prefix = peer ? 'HG' : 'HP';
     await _channel.invokeMethod<void>('startAdvertising', {
       'serviceId': serviceId,
       'username': Uint8List.fromList(utf8.encode('$prefix:$lobbyId|$host')),
       'manualAcceptConnections': '0',
+      if (replace && Platform.isIOS) 'replaceAdvertisement': true,
       'strategy': _strategy.toStrategyString(),
     });
   }

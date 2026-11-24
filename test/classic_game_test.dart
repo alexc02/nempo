@@ -549,8 +549,9 @@ void main() {
         expect(finalState['eliminated'], ['Ari', 'Bea', 'Cy']);
         expect(finalState['round'], 3);
       }
-      await tester.pump(const Duration(seconds: 30));
-      expect(session.game!.round, 3);
+      await tester.pump(const Duration(seconds: 3));
+      expect(session.game, isNull);
+      expect(session.snapshot!.started, isFalse);
     } finally {
       await nearby.close();
     }

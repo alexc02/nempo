@@ -268,11 +268,12 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
                   const SizedBox(height: 16),
                   Text(
                       "${strings('Players')} · ${snapshot.players.length}/${Lobby.capacity}"),
-                  for (final (index, name) in snapshot.players.indexed)
+                  for (final name in snapshot.players)
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       title: Text(name),
-                      trailing: index == 0 ? Text(strings('Host')) : null,
+                      trailing:
+                          name == snapshot.host ? Text(strings('Host')) : null,
                     ),
                   if (!snapshot.started && code != null) ...[
                     Text(strings('Game mode')),
