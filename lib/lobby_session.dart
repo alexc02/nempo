@@ -93,6 +93,9 @@ class LobbySession extends ChangeNotifier {
   final _unconfirmedGame = <String>{};
   Timer? _gameRetry;
   Timer? _lobbyReturn;
+  Timer? _deferredRoster;
+  Duration? _winnerVisibleUntil;
+  Map<String, Object>? _previousWinner;
   // The lobby revision when it last reopened. Game state revisions restart
   // at each rematch, so game messages also carry this value.
   int _gameEpoch = 0;
@@ -495,6 +498,9 @@ class LobbySession extends ChangeNotifier {
       final epoch = message['gameEpoch'] ?? 0;
       if (incoming == null || epoch is! int || epoch < _gameEpoch) return;
       if (incoming.revision > (_remoteSnapshot?.revision ?? -1)) {
+        if (epoch > _gameEpoch &&
+            (_remoteSnapshot?.started ?? false) &&
+            _deferRosterForWinner(endpoint, message)) return;
         if (epoch != _gameEpoch ||
             (!incoming.started && _remoteSnapshot?.started == true)) {
           _clearGame(keepLobby: true);
@@ -514,6 +520,28 @@ class LobbySession extends ChangeNotifier {
     } else if (_remoteSnapshot?.started ?? false) {
       _receiveGameFromHost(endpoint, message);
     }
+  }
+
+  bool _deferRosterForWinner(String endpoint, Map<String, dynamic> message) {
+    final previousWinner = message['previousWinner'];
+    if (_winnerVisibleUntil == null &&
+        previousWinner is Map<String, dynamic> &&
+        previousWinner['gameEpoch'] == _gameEpoch) {
+      final frame = GameFrame.fromJson(previousWinner, _remoteSnapshot!.players);
+      if (frame != null && frame.state.phase == ClassicPhase.winner) {
+        _showConfirmedGame(frame);
+      }
+    }
+    final deadline = _winnerVisibleUntil;
+    if (deadline == null) return false;
+    final remaining = deadline - _gameTime();
+    if (remaining <= Duration.zero) return false;
+    _deferredRoster?.cancel();
+    _deferredRoster = Timer(remaining, () {
+      _deferredRoster = null;
+      _received(endpoint, message);
+    });
+    return true;
   }
 
   void setForeground(bool foreground) {
@@ -994,6 +1022,10 @@ class LobbySession extends ChangeNotifier {
   void _showConfirmedGame(GameFrame frame, {Duration? countdownRemaining}) {
     final previous = _confirmedGame;
     final state = frame.state;
+    if (state.phase == ClassicPhase.winner &&
+        previous?.phase != ClassicPhase.winner) {
+      _winnerVisibleUntil = _gameTime() + _winnerAnnouncement;
+    }
     _setConfirmedFrame(frame);
     _recordWitnesses.removeWhere((revision, _) => revision <= state.revision);
     _countdownTimer?.cancel();
@@ -1096,11 +1128,16 @@ class LobbySession extends ChangeNotifier {
     _lobbyReturn = Timer(_winnerAnnouncement, () {
       _lobbyReturn = null;
       final lobby = _lobby!;
+      final previousWinner = {
+        ..._confirmedFrame!.toJson('gameState'),
+        'gameEpoch': _gameEpoch,
+      };
       lobby.reopen(_connections);
       _reconnectPlayers
           .removeWhere((_, player) => !lobby.snapshot.players.contains(player));
       _clearGame(keepLobby: true);
       _gameEpoch = lobby.snapshot.revision;
+      _previousWinner = previousWinner;
       _publishRoster();
       _updateAdvertisement(_Advertisement.host);
     });
@@ -1195,6 +1232,10 @@ class LobbySession extends ChangeNotifier {
     _clearGroup(keepLobby: keepLobby);
     _lobbyReturn?.cancel();
     _lobbyReturn = null;
+    _deferredRoster?.cancel();
+    _deferredRoster = null;
+    _winnerVisibleUntil = null;
+    _previousWinner = null;
     _game?.dispose();
     _game = null;
     _unconfirmedGame.clear();

@@ -2,7 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hot_potato/lobby.dart';
 
 void main() {
-  test('a successor keeps lobby join order when reopening the lobby', () {
+  test('reopening the lobby preserves Host succession order', () {
     final lobby = Lobby.takeOver(
       'Bea',
       LobbySnapshot(3, ['Ari', 'Bea', 'Cy', 'Dee'], true),

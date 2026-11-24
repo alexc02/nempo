@@ -27,11 +27,19 @@ void main() {
       await tester.pump(const Duration(seconds: 15));
       await tester.pump(const Duration(seconds: 2));
       await tester.pump(const Duration(seconds: 3));
+      mesh.drop = (from, to, message) =>
+          from == 'Ari' && to == 'Bea' && message['phase'] == 'winner';
       await tester.pump(const Duration(seconds: 15));
 
       expect(find.text('Cy wins!'), findsOneWidget);
-      expect(mesh['Bea'].game!.winner, 'Cy');
+      expect(mesh['Bea'].game!.winner, isNull);
       await tester.pump(const Duration(seconds: 3));
+      expect(find.text('Start game'), findsOneWidget);
+      expect(mesh['Bea'].game!.winner, 'Cy');
+      await tester.pump(const Duration(seconds: 2));
+      expect(mesh['Bea'].snapshot!.started, isTrue);
+      await tester.pump(const Duration(seconds: 1));
+      mesh.drop = null;
 
       expect(find.text('Start game'), findsOneWidget);
       expect(host.code, code);

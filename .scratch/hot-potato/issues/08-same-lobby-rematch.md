@@ -12,11 +12,17 @@
 
 ## Comments
 
-All 33 Flutter tests passed. The simulated Nearby tests verify that players
-return to the same lobby after the three-second winner announcement,
-eliminated players can play again, and the successor can update the roster
-and switch from Classic to Question Challenge before restarting. A delayed
+All 33 Flutter tests passed on the initial implementation. The simulated Nearby
+tests cover the return to the same lobby after the three-second winner
+announcement, eliminated players returning for the rematch, and the successor
+updating the roster and switching from Classic to Question Challenge. A delayed
 winner message from the first game cannot affect the rematch.
+
+The reopened roster carries the previous result. A connected guest who
+missed the winner update can display the result for three seconds before
+returning to the lobby. The rematch test covers that fallback. Static analysis
+found only Flutter deprecation notices. The current Flutter test run was
+blocked by the sandbox's local socket restriction.
 
 The Android and iOS Nearby setup patches were checked against the pinned
 plugin. Physical phone verification remains in [issue 05](05-three-phone-playtest.md).

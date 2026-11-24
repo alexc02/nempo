@@ -4,6 +4,7 @@ extension on LobbySession {
   Map<String, Object> _rosterMessage() => {
         ..._lobby!.snapshot.toJson(),
         if (_gameEpoch != 0) 'gameEpoch': _gameEpoch,
+        if (_previousWinner != null) 'previousWinner': _previousWinner!,
         if (_lobby!.snapshot.started)
           'group': {
             'id': _lobbyId!,
