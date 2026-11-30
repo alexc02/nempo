@@ -1,6 +1,8 @@
 import 'lobby.dart';
 import 'questions.dart';
 
+const appName = 'Nempo';
+
 class AppStrings {
   const AppStrings(this.language);
 

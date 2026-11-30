@@ -7,6 +7,8 @@ import 'package:nearby_cross/constants/nearby_strategies.dart';
 import 'package:nearby_cross/nearby_cross_methods.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import 'app_strings.dart';
+
 class NearbyLobby {
   static const serviceId = 'com.hotpotato.game';
   static const _strategy = NearbyStrategies.cluster;
@@ -107,7 +109,7 @@ class NearbyLobby {
     if (requestPermissions) await _requestPermissions();
     await _channel.invokeMethod<void>('startDiscovery', {
       'serviceId': serviceId,
-      'username': Uint8List.fromList(utf8.encode('Hot Potato')),
+      'username': Uint8List.fromList(utf8.encode(appName)),
       'strategy': _strategy.toStrategyString(),
     });
   }

@@ -21,7 +21,7 @@ Future<void> main() async {
     listenable: session,
     child: LobbyPage(session: session),
     builder: (context, home) => MaterialApp(
-      title: 'Hot Potato',
+      title: appName,
       locale: Locale(session.language == PlayerLanguage.romanian ? 'ro' : 'en'),
       supportedLocales: const [Locale('en'), Locale('ro')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
@@ -212,7 +212,7 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
             (session.handingOff && game?.phase != ClassicPhase.winner);
         return Scaffold(
           appBar: AppBar(
-            title: const Text('Hot Potato'),
+            title: const Text(appName),
             actions: [
               IconButton(
                 icon: const Icon(Icons.settings_outlined),
@@ -312,8 +312,7 @@ class _LobbyPageState extends State<LobbyPage> with WidgetsBindingObserver {
                           : 'Nearby lobbies')),
                   for (final lobby in session.discovered.entries)
                     ListTile(
-                      title: Text(
-                          lobby.value.isEmpty ? 'Hot Potato' : lobby.value),
+                      title: Text(lobby.value.isEmpty ? appName : lobby.value),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: session.joining
                           ? null

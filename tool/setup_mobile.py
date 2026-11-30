@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
+APP_NAME = "Nempo"
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 OVERRIDE = "dependency_overrides:\n  nearby_cross:\n    path: .dart_tool/nearby_cross\n"
 
@@ -172,6 +173,7 @@ def configure_android():
     tree = ET.parse(path)
     root = tree.getroot()
     android = "{" + ANDROID_NS + "}"
+    root.find("application").set(android + "label", APP_NAME)
     permissions = {
         "ACCESS_WIFI_STATE": {},
         "CHANGE_WIFI_STATE": {},
@@ -205,8 +207,10 @@ def configure_ios():
         raise SystemExit("Could not find the Nearby service ID in lib/nearby_lobby.dart.")
     service_hash = hashlib.sha256(service_id[1].encode()).hexdigest()[:12].upper()
     info.update(
-        NSBluetoothAlwaysUsageDescription="Find and join nearby Hot Potato lobbies.",
-        NSLocalNetworkUsageDescription="Connect to nearby Hot Potato players.",
+        CFBundleDisplayName=APP_NAME,
+        CFBundleName=APP_NAME,
+        NSBluetoothAlwaysUsageDescription=f"Find and join nearby {APP_NAME} lobbies.",
+        NSLocalNetworkUsageDescription=f"Connect to nearby {APP_NAME} players.",
         NSLocationWhenInUseUsageDescription="Connect directly to a nearby player’s Wi-Fi hotspot when available.",
     )
     services = info.setdefault("NSBonjourServices", [])

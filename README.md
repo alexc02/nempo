@@ -1,4 +1,4 @@
-# Hot Potato
+# Nempo
 
 ## Run the offline lobby
 
