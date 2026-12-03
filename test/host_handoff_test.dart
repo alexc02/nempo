@@ -21,7 +21,7 @@ void main() {
       await mesh.joinLobby(guestCount: 2);
       final code = host.code;
       await tester.pumpWidget(MaterialApp(home: LobbyPage(session: host)));
-      await tester.tap(find.text('Start game'));
+      await tester.tap(find.text('START GAME'));
       await tester.pump();
       await tester.pump(const Duration(seconds: 3));
       await tester.pump(const Duration(seconds: 15));
@@ -31,17 +31,17 @@ void main() {
           from == 'Ari' && to == 'Bea' && message['phase'] == 'winner';
       await tester.pump(const Duration(seconds: 15));
 
-      expect(find.text('Cy wins!'), findsOneWidget);
+      expect(find.text('CY WINS!'), findsOneWidget);
       expect(mesh['Bea'].game!.winner, isNull);
       await tester.pump(const Duration(seconds: 3));
-      expect(find.text('Start game'), findsOneWidget);
+      expect(find.text('START GAME'), findsOneWidget);
       expect(mesh['Bea'].game!.winner, 'Cy');
       await tester.pump(const Duration(seconds: 2));
       expect(mesh['Bea'].snapshot!.started, isTrue);
       await tester.pump(const Duration(seconds: 1));
       mesh.drop = null;
 
-      expect(find.text('Start game'), findsOneWidget);
+      expect(find.text('START GAME'), findsOneWidget);
       expect(host.code, code);
       expect(mesh['Bea'].snapshot!.players, ['Ari', 'Bea', 'Cy']);
       expect(mesh['Bea'].game, isNull);
@@ -52,7 +52,7 @@ void main() {
       await friend.join('Ari', 'Dee', code!);
       await tester.pump();
       expect(friend.snapshot!.players, ['Ari', 'Bea', 'Cy', 'Dee']);
-      await tester.tap(find.text('Start game'));
+      await tester.tap(find.text('START GAME'));
       await tester.pump();
       await tester.pump(const Duration(seconds: 3));
       expect(friend.activePlayers, ['Ari', 'Bea', 'Cy', 'Dee']);
@@ -192,9 +192,8 @@ void main() {
       await showLobby(host);
       mesh.drop =
           (from, to, message) => to == 'Bea' && message['type'] == 'roster';
-      await tester.tap(find.byType(DropdownButton<GameMode>));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Question Challenge').last);
+      await tester.ensureVisible(find.text('QUESTION CHALLENGE'));
+      await tester.tap(find.text('QUESTION CHALLENGE'));
       await tester.pumpAndSettle();
       expect(guest.snapshot!.mode, GameMode.classic);
       expect(host.canStart, isFalse);
@@ -205,8 +204,8 @@ void main() {
       expect(host.canStart, isTrue);
 
       await showLobby(guest);
-      expect(find.text('Game mode · Question Challenge'), findsOneWidget);
-      expect(find.byType(DropdownButton<GameMode>), findsNothing);
+      expect(find.text('QUESTION CHALLENGE'), findsOneWidget);
+      expect(find.text('CLASSIC'), findsNothing);
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       await tester.tap(find.byType(DropdownButton<PlayerLanguage>));
@@ -215,7 +214,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Gata'));
       await tester.pumpAndSettle();
-      expect(find.text('Mod de joc · Provocare cu întrebări'), findsOneWidget);
+      expect(find.text('PROVOCARE CU ÎNTREBĂRI'), findsOneWidget);
       final reopened = LobbySession(preferences: preferences);
       expect(reopened.language, PlayerLanguage.romanian);
       reopened.dispose();
@@ -233,22 +232,26 @@ void main() {
       host.pass('Bea');
       await tester.pump();
 
-      expect(find.text('Ai bomba!'), findsOneWidget);
+      expect(find.text('RĂSPUNDE ÎNTÂI'), findsOneWidget);
       expect(find.text('Câte zile are o săptămână?'), findsOneWidget);
       expect(find.byType(FilledButton), findsNWidgets(4));
-      expect(find.text('Pasează către'), findsNothing);
+      expect(find.text('ATINGE UN JUCĂTOR CA SĂ PASEZI'), findsNothing);
       await tester.tap(find.widgetWithText(FilledButton, 'Cinci'));
       await tester.pump();
       expect(find.text('Care este capitala Italiei?'), findsOneWidget);
-      expect(find.text('Pasează către'), findsNothing);
+      expect(find.text('ATINGE UN JUCĂTOR CA SĂ PASEZI'), findsNothing);
       await tester.tap(find.widgetWithText(FilledButton, 'Roma'));
       await tester.pump();
-      expect(find.text('Pasează către'), findsOneWidget);
+      expect(find.text('ATINGE UN JUCĂTOR CA SĂ PASEZI'), findsOneWidget);
       expect(guest.canPassTo('Ari'), isFalse);
       expect(guest.canPassTo('Cy'), isTrue);
+      expect(guest.passBackLock?.recipient, 'Ari');
+      expect(find.byIcon(Icons.lock_rounded), findsOneWidget);
       await tester.pump(const Duration(seconds: 1));
       expect(guest.canPassTo('Ari'), isTrue);
-      await tester.tap(find.widgetWithText(FilledButton, 'Cy'));
+      expect(guest.passBackLock, isNull);
+      expect(find.byIcon(Icons.lock_rounded), findsNothing);
+      await tester.tap(find.widgetWithText(FilledButton, 'CY'));
       await tester.pump();
       expect(
           mesh['Cy'].question!.prompt, 'How many sides does a triangle have?');

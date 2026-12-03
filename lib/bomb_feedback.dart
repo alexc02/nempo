@@ -11,6 +11,15 @@ import 'lobby_session.dart';
 
 enum _Cue { tick, explosion }
 
+/// How often the holder's phone ticks, buzzes and pulses with [remaining]
+/// time on the fuse.
+Duration tickInterval(Duration remaining) => Duration(
+        milliseconds: switch (remaining.inMilliseconds) {
+      > 10000 => 1000,
+      > 4000 => 525,
+      _ => 240,
+    });
+
 class BombFeedback {
   BombFeedback(this._session) {
     _session.addListener(update);
@@ -79,14 +88,14 @@ class BombFeedback {
     _tickTimer = null;
     final remaining = _session.localBombTime;
     if (remaining == null) return;
-    final (interval, volume, haptic) = switch (remaining.inMilliseconds) {
-      > 10000 => (1000, 0.35, HapticFeedback.lightImpact),
-      > 4000 => (525, 0.60, HapticFeedback.mediumImpact),
-      _ => (240, 0.90, HapticFeedback.mediumImpact),
+    final (volume, haptic) = switch (remaining.inMilliseconds) {
+      > 10000 => (0.35, HapticFeedback.lightImpact),
+      > 4000 => (0.60, HapticFeedback.mediumImpact),
+      _ => (0.90, HapticFeedback.mediumImpact),
     };
     if (_soundAllowed) _play(_Cue.tick, volume);
     if (_session.vibrationEnabled) _effect(haptic);
-    _tickTimer = Timer(Duration(milliseconds: interval), _tick);
+    _tickTimer = Timer(tickInterval(remaining), _tick);
   }
 
   void _setAwake(bool awake) {

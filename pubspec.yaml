@@ -1,7 +1,7 @@
 name: hot_potato
 description: An offline party game for nearby phones.
 publish_to: none
-version: 0.1.0+1
+version: 1.0.0+1
 environment:
   sdk: ^3.5.0
 dependencies:
@@ -27,3 +27,8 @@ flutter:
   assets:
     - assets/audio/tick.wav
     - assets/audio/explosion.wav
+    - assets/fonts/OFL.txt
+  fonts:
+    - family: Anton
+      fonts:
+        - asset: assets/fonts/Anton-Regular.ttf

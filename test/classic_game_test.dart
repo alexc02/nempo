@@ -46,7 +46,7 @@ void main() {
         'remainingMicros': 11500000,
       };
       await nearby.event('payloadReceived', 'Ari', holding);
-      expect(find.text('Ari has the bomb!'), findsOneWidget);
+      expect(find.text('HAS THE BOMB'), findsOneWidget);
       expect(haptics, isEmpty);
 
       final received = {
@@ -85,7 +85,8 @@ void main() {
       expect(session.soundEnabled, isFalse);
       await tester.tap(find.text('Done'));
       await tester.pumpAndSettle();
-      expect(find.text('You have the bomb!'), findsOneWidget);
+      expect(find.text('PASS IT'), findsOneWidget);
+      expect(find.text('FROM ARI'), findsOneWidget);
 
       const elimination = {
         'type': 'gameState',
@@ -98,7 +99,7 @@ void main() {
       haptics.clear();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await nearby.event('payloadReceived', 'Ari', elimination);
-      expect(find.text('Bea was eliminated.'), findsOneWidget);
+      expect(find.text('BOOM'), findsOneWidget);
       expect(haptics, isEmpty);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await nearby.event('payloadReceived', 'Ari', elimination);
@@ -151,10 +152,10 @@ void main() {
       expect(session.canPassTo('Cy'), isFalse);
       await tester.pump(const Duration(milliseconds: 1));
       await tester.pumpWidget(MaterialApp(home: LobbyPage(session: session)));
-      expect(find.text('Game ended without a winner.'), findsOneWidget);
-      await tester.tap(find.text('Start a new lobby'));
+      expect(find.text('GAME ENDED WITHOUT A WINNER.'), findsOneWidget);
+      await tester.tap(find.text('START A NEW LOBBY'));
       await tester.pumpAndSettle();
-      expect(find.text('Create lobby'), findsOneWidget);
+      expect(find.text('CREATE'), findsOneWidget);
     } finally {
       await nearby.close();
     }
@@ -171,7 +172,7 @@ void main() {
       await nearby.finishCountdown();
       await tester.pump(const Duration(seconds: 13));
       await nearby.event('endpointDisconnected', 'Bea');
-      expect(find.text('Waiting for Bea to return…'), findsOneWidget);
+      expect(find.text('WAITING FOR BEA TO RETURN…'), findsOneWidget);
       expect(session.canPassTo('Cy'), isFalse);
       await tester.pump(const Duration(seconds: 7));
       await nearby.reconnect('Bea', 'new-bea', available: false);
@@ -415,7 +416,7 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       expect(find.text('Waiting for players…'), findsOneWidget);
       await nearby.finishCountdown();
-      expect(find.text('You have the bomb!'), findsOneWidget);
+      expect(find.text('PASS IT'), findsOneWidget);
       expect(nearby.latest('gameState')['holder'], 'Ari');
       expect(
           nearby.latest('gameState').keys,
@@ -431,7 +432,7 @@ void main() {
           ]));
 
       await tester.pump(const Duration(milliseconds: 14999));
-      await tester.tap(find.widgetWithText(FilledButton, 'Bea'));
+      await tester.tap(find.widgetWithText(FilledButton, 'BEA'));
       await tester.pump();
       expect(find.text('Passing…'), findsOneWidget);
       expect(nearby.latest('gameState')['holder'], 'Ari');
@@ -448,10 +449,10 @@ void main() {
       expect(nearby.latest('gameState')['holder'], 'Bea');
       final explosion = nearby.latest('gameRecord');
       expect(explosion['eliminated'], ['Bea']);
-      expect(find.text('Bea was eliminated.'), findsNothing);
+      expect(find.text('BEA WAS ELIMINATED.'), findsNothing);
       await nearby.ack('Cy', explosion);
       await nearby.ack('Dee', explosion);
-      expect(find.text('Bea was eliminated.'), findsOneWidget);
+      expect(find.text('BEA WAS ELIMINATED.'), findsOneWidget);
     } finally {
       await nearby.close();
     }
@@ -605,7 +606,7 @@ void main() {
         'holder': 'Bea',
       };
       await nearby.event('payloadReceived', 'Ari', holding);
-      await tester.tap(find.widgetWithText(FilledButton, 'Cy'));
+      await tester.tap(find.widgetWithText(FilledButton, 'CY'));
       await tester.pump();
       expect(find.text('Passing…'), findsOneWidget);
       expect(nearby.latest('gamePass', to: 'Ari')['recipient'], 'Cy');
@@ -618,17 +619,17 @@ void main() {
       };
       await nearby.event('payloadReceived', 'Ari', transfer);
       expect(nearby.latest('gameRecordAck', to: 'Ari')['revision'], 3);
-      expect(find.text('You have the bomb!'), findsOneWidget);
+      expect(find.text('PASS IT'), findsOneWidget);
       expect(find.text('Passing…'), findsOneWidget);
 
       await nearby.event('payloadReceived', 'Ari', {
         ...transfer,
         'type': 'gameState',
       });
-      expect(find.text('Cy has the bomb!'), findsOneWidget);
+      expect(find.text('HAS THE BOMB'), findsOneWidget);
       expect(find.text('Passing…'), findsNothing);
       await nearby.event('payloadReceived', 'Ari', holding);
-      expect(find.text('Cy has the bomb!'), findsOneWidget);
+      expect(find.text('HAS THE BOMB'), findsOneWidget);
     } finally {
       await nearby.close();
     }

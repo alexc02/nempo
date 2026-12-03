@@ -65,6 +65,8 @@ class LobbySession extends ChangeNotifier {
   static const _soundKey = 'bombSound';
   static const _vibrationKey = 'bombVibration';
   static const _languageKey = 'playerLanguage';
+  static const _nicknameKey = 'nickname';
+  static const _howToKey = 'howToSeen';
   late final NearbyLobby _nearby;
   final SharedPreferences? _preferences;
   final _discovered = <String, ({String name, String lobbyId})>{};
@@ -87,6 +89,7 @@ class LobbySession extends ChangeNotifier {
   late PlayerLanguage _language = PlayerLanguage.values
           .asNameMap()[_preferences?.getString(_languageKey)] ??
       PlayerLanguage.english;
+  late bool _howToSeen = _preferences?.getBool(_howToKey) ?? false;
   ClassicGame? _game;
   ClassicState? get _confirmedGame => _confirmedFrame?.state;
   Duration? _guestBombDeadline;
@@ -172,6 +175,10 @@ class LobbySession extends ChangeNotifier {
   void _changed() => notifyListeners();
   int get countdown => _countdown;
   bool get passing => _holderRequest is _PassRequest;
+  String? get passingTo => switch (_holderRequest) {
+        _PassRequest(:final recipient) => recipient,
+        _ => null,
+      };
   bool get answering => _holderRequest is _AnswerRequest;
   PlayerLanguage get language => _language;
 
@@ -224,6 +231,25 @@ class LobbySession extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The nickname this phone last played under.
+  String get savedNickname => _preferences?.getString(_nicknameKey) ?? '';
+
+  void rememberNickname(String nickname) {
+    final trimmed = nickname.trim();
+    if (trimmed.isNotEmpty) {
+      unawaited(_preferences?.setString(_nicknameKey, trimmed));
+    }
+  }
+
+  bool get howToSeen => _howToSeen;
+
+  void markHowToSeen() {
+    if (_howToSeen) return;
+    _howToSeen = true;
+    unawaited(_preferences?.setBool(_howToKey, true));
+    notifyListeners();
+  }
+
   void setSoundEnabled(bool enabled) {
     _soundEnabled = enabled;
     unawaited(_preferences?.setBool(_soundKey, enabled));
@@ -254,6 +280,23 @@ class LobbySession extends ChangeNotifier {
         active.contains(recipient) &&
         !(state.delayedRecipient(active.length) == recipient &&
             _passBackTimer != null);
+  }
+
+  /// The sender the local holder must wait for before passing back, and how
+  /// much of the pass-back delay is left.
+  ({String recipient, Duration remaining})? get passBackLock {
+    final state = _localHoldingState;
+    final deadline = _passBackDeadline;
+    if (state == null || deadline == null || _passBackTimer == null) {
+      return null;
+    }
+    final recipient = state.delayedRecipient(activePlayers.length);
+    if (recipient == null) return null;
+    final remaining = deadline - _gameTime();
+    return (
+      recipient: recipient,
+      remaining: remaining < Duration.zero ? Duration.zero : remaining,
+    );
   }
 
   Map<String, String> get discovered => Map.unmodifiable({
@@ -527,7 +570,8 @@ class LobbySession extends ChangeNotifier {
     if (_winnerVisibleUntil == null &&
         previousWinner is Map<String, dynamic> &&
         previousWinner['gameEpoch'] == _gameEpoch) {
-      final frame = GameFrame.fromJson(previousWinner, _remoteSnapshot!.players);
+      final frame =
+          GameFrame.fromJson(previousWinner, _remoteSnapshot!.players);
       if (frame != null && frame.state.phase == ClassicPhase.winner) {
         _showConfirmedGame(frame);
       }
